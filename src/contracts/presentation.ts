@@ -1,6 +1,6 @@
 import type { RaceSessionState } from './race';
 import type { SurfaceType } from './track';
-import type { VehicleState } from './vehicle';
+import type { DriftStage, DriftState, VehicleState } from './vehicle';
 
 export type CameraMode = 'chase' | 'tcam' | 'hood';
 
@@ -20,6 +20,7 @@ export interface RenderFrameState {
   fps?: number;
   hudHidden?: boolean;
   paused?: boolean;
+  drivingInputActive?: boolean;
   recoveryFlashRemainingS?: number;
   recoveryCooldownRatio?: number;
   recoveryNoticeActive?: boolean;
@@ -37,4 +38,8 @@ export interface AudioTelemetry {
   absActive: boolean;
   tcActive: boolean;
   muted: boolean;
+  driftState?: DriftState;
+  driftStage?: DriftStage;
+  driftAngleDeg?: number;
+  driftIntensity?: number;
 }

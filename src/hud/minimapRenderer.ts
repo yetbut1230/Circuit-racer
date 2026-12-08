@@ -8,6 +8,7 @@ interface Point2D {
 export class MinimapRenderer {
   public readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
+  private readonly trackLayer: HTMLCanvasElement | null = null;
   private readonly points: Point2D[] = [];
   private readonly startLineA: Point2D;
   private readonly startLineB: Point2D;
@@ -74,21 +75,21 @@ export class MinimapRenderer {
       start.position.x + start.right.x * half,
       start.position.z + start.right.z * half,
     );
+
+    if (typeof document !== 'undefined' && this.points.length >= 2) {
+      const layer = document.createElement('canvas');
+      layer.width = this.size * dpr;
+      layer.height = this.size * dpr;
+      const layerCtx = layer.getContext('2d');
+      if (layerCtx) {
+        layerCtx.scale(dpr, dpr);
+        this.drawStaticTrack(layerCtx);
+        this.trackLayer = layer;
+      }
+    }
   }
 
-  private project(x: number, z: number): Point2D {
-    return {
-      x: this.offsetX + (x - this.minX) * this.scale,
-      y: this.size - (this.offsetY + (z - this.minZ) * this.scale),
-    };
-  }
-
-  public render(playerPos: Vec3, playerYaw: number, ghost: GhostFrame | null): void {
-    const ctx = this.ctx;
-    if (!ctx || this.points.length < 2) return;
-
-    ctx.clearRect(0, 0, this.size, this.size);
-
+  private drawStaticTrack(ctx: CanvasRenderingContext2D): void {
     // Borderless track outline: dark contrast halo + subtle ice glow + crisp white core
     ctx.beginPath();
     ctx.moveTo(this.points[0].x, this.points[0].y);
@@ -125,6 +126,26 @@ export class MinimapRenderer {
     ctx.arc(midX, midY, 1.4, 0, Math.PI * 2);
     ctx.fillStyle = '#ffffff';
     ctx.fill();
+  }
+
+  private project(x: number, z: number): Point2D {
+    return {
+      x: this.offsetX + (x - this.minX) * this.scale,
+      y: this.size - (this.offsetY + (z - this.minZ) * this.scale),
+    };
+  }
+
+  public render(playerPos: Vec3, playerYaw: number, ghost: GhostFrame | null): void {
+    const ctx = this.ctx;
+    if (!ctx || this.points.length < 2) return;
+
+    ctx.clearRect(0, 0, this.size, this.size);
+
+    if (this.trackLayer) {
+      ctx.drawImage(this.trackLayer, 0, 0, this.size, this.size);
+    } else {
+      this.drawStaticTrack(ctx);
+    }
 
     // Ghost / opponent low-saturation marker
     if (ghost) {

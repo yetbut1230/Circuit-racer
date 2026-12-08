@@ -535,6 +535,9 @@
 }
 
 .hud-delta {
+  display: inline-block;
+  min-width: 54px;
+  contain: layout style;
   font-weight: 700;
 }
 

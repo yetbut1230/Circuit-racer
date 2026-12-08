@@ -83,10 +83,10 @@ export interface TrackDefinition {
 export interface TrackQuery {
   readonly definition: TrackDefinition;
   sampleCenterline(s: number): CenterlineSample;
-  worldToFrenet(position: Vec3): { s: number; d: number };
+  worldToFrenet(position: Vec3, hintS?: number): { s: number; d: number };
   frenetToWorld(s: number, d: number): Vec3;
-  sampleSurface(position: Vec3): SurfaceSample;
-  queryBarrier(position: Vec3, radius?: number): BarrierSample;
+  sampleSurface(position: Vec3, hintS?: number): SurfaceSample;
+  queryBarrier(position: Vec3, radius?: number, hintS?: number): BarrierSample;
 }
 
 /** Create a flat straight-loop mock TrackQuery for unit tests and isolation. */

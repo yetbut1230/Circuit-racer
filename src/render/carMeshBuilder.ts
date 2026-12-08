@@ -1,9 +1,18 @@
 import * as THREE from 'three';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clamp, forwardFromYaw, type GhostFrame, type VehicleState, type WheelId } from '../contracts/index';
 import { mergeGeometryParts, type GeometryPart } from './meshMergeUtils';
 import type { CarVisual, GhostVisual, WheelContactSample } from './types';
 
 export type { CarVisual, GhostVisual } from './types';
+
+const CAR_MODEL_URL = '/models/car.glb';
+const DRACO_DECODER_PATH = '/draco/';
+const TARGET_CAR_LENGTH_M = 4.55;
+const GLB_WHEEL_NODES = ['WHEEL_LF', 'WHEEL_RF', 'WHEEL_LR', 'WHEEL_RR'] as const;
+const GLB_DISC_NODES = ['DISC_LF', 'DISC_RF', 'DISC_LR', 'DISC_RR'] as const;
+const GLB_SUSP_NODES = ['SUSP_LF', 'SUSP_RF', 'SUSP_LR', 'SUSP_RR'] as const;
 
 // Porsche 911 GT3 RS (992) staggered 20" front / 21" rear chassis dimensions
 const FRONT_Z = 1.46;
@@ -537,6 +546,341 @@ function createUnitRimGeometry(): THREE.BufferGeometry {
   return merged;
 }
 
+interface GlbWheelRig {
+  steerPivot: THREE.Group;
+  spinPivot: THREE.Group;
+  steerable: boolean;
+}
+
+interface WheelCoords {
+  x: number;
+  z: number;
+  radius: number;
+}
+
+interface FlashTarget {
+  mat: THREE.Material;
+  baseTransparent: boolean;
+  baseOpacity: number;
+}
+
+interface GlbCarRefs {
+  glbActive: boolean;
+  wheelRigs: GlbWheelRig[];
+  wheelCoords: WheelCoords[];
+  brakeLightMats: THREE.MeshStandardMaterial[];
+  brakeDiscMats: THREE.MeshStandardMaterial[];
+  flashEmissiveMats: THREE.MeshStandardMaterial[];
+}
+
+function createExhaustFlameRig(): {
+  group: THREE.Group;
+  leftFlame: THREE.Mesh;
+  rightFlame: THREE.Mesh;
+  material: THREE.MeshBasicMaterial;
+} {
+  const flameGroup = new THREE.Group();
+  flameGroup.name = 'exhaust-backfire-flames';
+  flameGroup.visible = false;
+
+  const flameGeo = new THREE.ConeGeometry(0.042, 0.30, 10, 1, true);
+  flameGeo.rotateX(-Math.PI / 2);
+  flameGeo.translate(0, 0, -0.15);
+
+  const material = new THREE.MeshBasicMaterial({
+    color: 0xff9e3d,
+    transparent: true,
+    opacity: 0.85,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+
+  const leftFlame = new THREE.Mesh(flameGeo, material);
+  leftFlame.position.set(0.095, 0.225, -2.14);
+  leftFlame.castShadow = false;
+  leftFlame.receiveShadow = false;
+
+  const rightFlame = new THREE.Mesh(flameGeo, material);
+  rightFlame.position.set(-0.095, 0.225, -2.14);
+  rightFlame.castShadow = false;
+  rightFlame.receiveShadow = false;
+
+  flameGroup.add(leftFlame, rightFlame);
+  return { group: flameGroup, leftFlame, rightFlame, material };
+}
+
+function styleGlbSceneAndCollectRefs(
+  root: THREE.Object3D,
+  refs: GlbCarRefs,
+  flashTargets: FlashTarget[],
+  flashSeen: Set<THREE.Material>,
+): void {
+  const styledMaterials = new Set<THREE.Material>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh || !mesh.material) return;
+
+    const meshName = mesh.name || '';
+    const isBlurOverlay = /RIM_BLUR|GEO_RIM_STATIC/i.test(meshName);
+    if (isBlurOverlay) {
+      mesh.visible = false;
+      mesh.castShadow = false;
+      mesh.receiveShadow = false;
+      return;
+    }
+
+    // Strict iPad 60fps shadow policy: only exterior car body shell casts shadow
+    const isMainBodyShell = /exterior_SUB0|GEO_DOOR_L_EXT_Carpaint|GEO_DOOR_R_EXT_Carpaint/i.test(meshName);
+    mesh.castShadow = isMainBodyShell;
+    mesh.receiveShadow = isMainBodyShell;
+
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const mat of mats) {
+      const std = mat as THREE.MeshStandardMaterial;
+      const mName = std.name || '';
+      const combined = `${meshName} ${mName}`;
+
+      if (!styledMaterials.has(mat)) {
+        styledMaterials.add(mat);
+
+        // Ensure color textures decode in sRGB without ever replacing original materials or maps
+        if (std.map) {
+          std.map.colorSpace = THREE.SRGBColorSpace;
+          std.map.needsUpdate = true;
+        }
+        if (std.emissiveMap) {
+          std.emissiveMap.colorSpace = THREE.SRGBColorSpace;
+          std.emissiveMap.needsUpdate = true;
+        }
+
+        if (/Carpaint/i.test(combined)) {
+          std.envMapIntensity = 1.45;
+        } else if (/Windows|Windshield|INT_Glass|Glass_Emissive/i.test(combined)) {
+          std.envMapIntensity = 1.55;
+        } else if (/EXT_RIM|GEO_RIM/i.test(combined)) {
+          std.envMapIntensity = 1.35;
+        } else if (/TIRE|Tyre/i.test(combined)) {
+          std.envMapIntensity = 0.35;
+        } else if (/Emissive_Light_Front|AUX_LIGHT|^L0_|^L1_|ST_FRONT/i.test(combined)) {
+          std.emissiveIntensity = 2.4;
+          std.toneMapped = false;
+          std.envMapIntensity = 1.0;
+        } else if (/Emissive_Light_Rear|RAIN_LIGHTS|^B0_|ST_REAR/i.test(combined)) {
+          std.emissiveIntensity = 0.85;
+          std.toneMapped = false;
+          std.envMapIntensity = 1.0;
+          if (!refs.brakeLightMats.includes(std)) {
+            refs.brakeLightMats.push(std);
+          }
+        } else if (/DISC|EXT_Disc/i.test(combined)) {
+          std.emissive = new THREE.Color(0xff4210);
+          std.emissiveIntensity = 0;
+          std.envMapIntensity = 1.05;
+          if (!refs.brakeDiscMats.includes(std)) {
+            refs.brakeDiscMats.push(std);
+          }
+        } else if (/CALIPER|EXALTS|EXALST/i.test(combined)) {
+          std.envMapIntensity = 1.15;
+        } else if (/COCKPIT|Steer|BELT|NET|WIPER|INT_/i.test(combined)) {
+          std.envMapIntensity = 0.5;
+        } else {
+          std.envMapIntensity = 0.95;
+        }
+      }
+
+      if (mat.transparent) continue;
+      if (!flashSeen.has(mat)) {
+        flashSeen.add(mat);
+        flashTargets.push({
+          mat,
+          baseTransparent: mat.transparent,
+          baseOpacity: mat.opacity,
+        });
+      }
+      if (
+        std.isMeshStandardMaterial &&
+        !refs.brakeLightMats.includes(std) &&
+        !refs.brakeDiscMats.includes(std) &&
+        !/Emissive_Light_Front|AUX_LIGHT|^L0_|^L1_/i.test(combinedName(meshName, mName)) &&
+        !refs.flashEmissiveMats.includes(std)
+      ) {
+        refs.flashEmissiveMats.push(std);
+      }
+    }
+  });
+}
+
+function combinedName(a: string, b: string): string {
+  return `${a} ${b}`;
+}
+
+function loadAndIntegrateCarGlb(
+  glbChassisGroup: THREE.Group,
+  glbWheelsGroup: THREE.Group,
+  fallbackChassisGroup: THREE.Group,
+  fallbackWheelsGroup: THREE.Group,
+  exhaustGroup: THREE.Group,
+  exhaustFlames: { leftFlame: THREE.Mesh; rightFlame: THREE.Mesh },
+  refs: GlbCarRefs,
+  flashTargets: FlashTarget[],
+  flashSeen: Set<THREE.Material>,
+): void {
+  if (typeof window === 'undefined') return;
+
+  const dracoLoader = new DRACOLoader();
+  dracoLoader.setDecoderPath(DRACO_DECODER_PATH);
+  const loader = new GLTFLoader();
+  loader.setDRACOLoader(dracoLoader);
+
+  loader.load(
+    CAR_MODEL_URL,
+    (gltf) => {
+      try {
+        const modelRoot = gltf.scene;
+        // Calibrate inside an origin-aligned root before attaching to moving car groups
+        const calibrationRoot = new THREE.Group();
+        calibrationRoot.add(modelRoot);
+        calibrationRoot.updateMatrixWorld(true);
+
+        const initialBox = new THREE.Box3().setFromObject(modelRoot);
+        const initialSize = new THREE.Vector3();
+        initialBox.getSize(initialSize);
+
+        if (initialSize.x > initialSize.z) {
+          modelRoot.rotation.y = Math.PI / 2;
+          calibrationRoot.updateMatrixWorld(true);
+          initialBox.setFromObject(modelRoot);
+          initialBox.getSize(initialSize);
+        }
+
+        // Ensure front faces +Z by checking front-left vs rear-left wheel Z when present
+        const wfCheck = modelRoot.getObjectByName(GLB_WHEEL_NODES[0]);
+        const wrCheck = modelRoot.getObjectByName(GLB_WHEEL_NODES[2]);
+        if (wfCheck && wrCheck) {
+          const wfBox = new THREE.Box3().setFromObject(wfCheck);
+          const wrBox = new THREE.Box3().setFromObject(wrCheck);
+          const wfZ = (wfBox.min.z + wfBox.max.z) * 0.5;
+          const wrZ = (wrBox.min.z + wrBox.max.z) * 0.5;
+          if (wfZ < wrZ) {
+            modelRoot.rotation.y += Math.PI;
+            calibrationRoot.updateMatrixWorld(true);
+            initialBox.setFromObject(modelRoot);
+            initialBox.getSize(initialSize);
+          }
+        }
+
+        const scaleFactor = TARGET_CAR_LENGTH_M / Math.max(initialSize.z, 0.001);
+        modelRoot.scale.multiplyScalar(scaleFactor);
+        calibrationRoot.updateMatrixWorld(true);
+
+        const scaledBox = new THREE.Box3().setFromObject(modelRoot);
+        modelRoot.position.set(
+          -(scaledBox.min.x + scaledBox.max.x) * 0.5,
+          -scaledBox.min.y,
+          -(scaledBox.min.z + scaledBox.max.z) * 0.5,
+        );
+        calibrationRoot.updateMatrixWorld(true);
+
+        // Hide AC blur-rim overlays before measuring wheel bounding boxes
+        modelRoot.traverse((obj) => {
+          if (/RIM_BLUR|GEO_RIM_STATIC/i.test(obj.name)) {
+            obj.visible = false;
+          }
+        });
+
+        // Build detached origin anchor for wheel pivots so attach() keeps calibrated positions
+        const wheelAnchor = new THREE.Group();
+        const wheelRigs: GlbWheelRig[] = [];
+        const wheelBox = new THREE.Box3();
+        const wheelCenter = new THREE.Vector3();
+        const wheelSize = new THREE.Vector3();
+
+        for (let i = 0; i < GLB_WHEEL_NODES.length; i++) {
+          const wheelNode = modelRoot.getObjectByName(GLB_WHEEL_NODES[i]);
+          if (!wheelNode) continue;
+
+          const discNode = modelRoot.getObjectByName(GLB_DISC_NODES[i]);
+          const suspNode = modelRoot.getObjectByName(GLB_SUSP_NODES[i]);
+
+          wheelBox.setFromObject(wheelNode);
+          wheelBox.getCenter(wheelCenter);
+          wheelBox.getSize(wheelSize);
+
+          const steerPivot = new THREE.Group();
+          steerPivot.name = `glb-wheel-steer-${GLB_WHEEL_NODES[i]}`;
+          steerPivot.position.copy(wheelCenter);
+          wheelAnchor.add(steerPivot);
+
+          const spinPivot = new THREE.Group();
+          spinPivot.name = `glb-wheel-spin-${GLB_WHEEL_NODES[i]}`;
+          steerPivot.add(spinPivot);
+
+          wheelAnchor.updateMatrixWorld(true);
+          calibrationRoot.updateMatrixWorld(true);
+
+          spinPivot.attach(wheelNode);
+          if (discNode) spinPivot.attach(discNode);
+          if (suspNode) steerPivot.attach(suspNode);
+
+          wheelRigs.push({
+            steerPivot,
+            spinPivot,
+            steerable: i < 2,
+          });
+          refs.wheelCoords[i] = {
+            x: wheelCenter.x,
+            z: wheelCenter.z,
+            radius: clamp(wheelSize.y * 0.5, 0.24, 0.45),
+          };
+        }
+
+        // Calibrate exhaust backfire flame placement from GEO_EXALST if present
+        const exhaustNode = modelRoot.getObjectByName('GEO_EXALST');
+        if (exhaustNode) {
+          const exBox = new THREE.Box3().setFromObject(exhaustNode);
+          const exCenter = new THREE.Vector3();
+          const exSize = new THREE.Vector3();
+          exBox.getCenter(exCenter);
+          exBox.getSize(exSize);
+          const tipZ = exBox.min.z - 0.02;
+          const tipY = exBox.min.y + Math.min(0.14, exSize.y * 0.35);
+          exhaustFlames.leftFlame.position.set(exCenter.x + 0.11, tipY, tipZ);
+          exhaustFlames.rightFlame.position.set(exCenter.x - 0.11, tipY, tipZ);
+        }
+
+        styleGlbSceneAndCollectRefs(modelRoot, refs, flashTargets, flashSeen);
+        styleGlbSceneAndCollectRefs(wheelAnchor, refs, flashTargets, flashSeen);
+
+        // Move calibrated body and wheels into live car rig
+        glbChassisGroup.add(modelRoot);
+        while (wheelAnchor.children.length > 0) {
+          glbWheelsGroup.add(wheelAnchor.children[0]);
+        }
+
+        refs.wheelRigs = wheelRigs;
+        refs.glbActive = true;
+        glbChassisGroup.visible = true;
+        glbWheelsGroup.visible = wheelRigs.length === 4;
+        fallbackChassisGroup.visible = false;
+        fallbackWheelsGroup.visible = false;
+        exhaustGroup.visible = false;
+      } catch (err) {
+        console.warn('[carMeshBuilder] Failed to integrate GLB car, keeping procedural fallback:', err);
+      } finally {
+        dracoLoader.dispose();
+      }
+    },
+    undefined,
+    (err) => {
+      console.warn('[carMeshBuilder] Failed to load /models/car.glb, keeping procedural fallback:', err);
+      dracoLoader.dispose();
+    },
+  );
+}
+
 export function buildCarMesh(): CarVisual {
   const group = new THREE.Group();
   group.name = 'player-car-992-gt3rs';
@@ -544,6 +888,27 @@ export function buildCarMesh(): CarVisual {
   const chassisGroup = new THREE.Group();
   chassisGroup.name = 'gt3rs-chassis';
   group.add(chassisGroup);
+
+  const fallbackChassisGroup = new THREE.Group();
+  fallbackChassisGroup.name = 'gt3rs-fallback-chassis';
+  chassisGroup.add(fallbackChassisGroup);
+
+  const fallbackWheelsGroup = new THREE.Group();
+  fallbackWheelsGroup.name = 'gt3rs-fallback-wheels';
+  group.add(fallbackWheelsGroup);
+
+  const glbChassisGroup = new THREE.Group();
+  glbChassisGroup.name = 'gt3rs-glb-chassis';
+  glbChassisGroup.visible = false;
+  chassisGroup.add(glbChassisGroup);
+
+  const glbWheelsGroup = new THREE.Group();
+  glbWheelsGroup.name = 'gt3rs-glb-wheels';
+  glbWheelsGroup.visible = false;
+  group.add(glbWheelsGroup);
+
+  const exhaustRig = createExhaustFlameRig();
+  chassisGroup.add(exhaustRig.group);
 
   const carbonTextures = createCarbonTextures();
   const discTextures = createBrakeDiscTexture();
@@ -673,7 +1038,7 @@ export function buildCarMesh(): CarVisual {
   const bodyPaintMesh = new THREE.Mesh(mergeGeometryParts(paintParts, false), iceGreyMat);
   bodyPaintMesh.castShadow = true;
   bodyPaintMesh.receiveShadow = true;
-  chassisGroup.add(bodyPaintMesh);
+  fallbackChassisGroup.add(bodyPaintMesh);
   bodyGeo.dispose();
   fenderGeo.dispose();
   rearHipGeo.dispose();
@@ -695,7 +1060,7 @@ export function buildCarMesh(): CarVisual {
   );
   wingShadowMesh.castShadow = true;
   wingShadowMesh.receiveShadow = false;
-  chassisGroup.add(wingShadowMesh);
+  fallbackChassisGroup.add(wingShadowMesh);
   mainWingGeo.dispose();
   pylonGeo.dispose();
   endplateGeo.dispose();
@@ -715,7 +1080,7 @@ export function buildCarMesh(): CarVisual {
   activeWingFlapMesh.castShadow = false;
   activeWingFlapMesh.receiveShadow = false;
   activeWingFlapGroup.add(activeWingFlapMesh);
-  chassisGroup.add(activeWingFlapGroup);
+  fallbackChassisGroup.add(activeWingFlapGroup);
   upperFlapGeo.dispose();
   drsPodGeo.dispose();
 
@@ -759,7 +1124,7 @@ export function buildCarMesh(): CarVisual {
   const carbonTrimMesh = new THREE.Mesh(mergeGeometryParts(carbonParts, false), carbonMat);
   carbonTrimMesh.castShadow = false;
   carbonTrimMesh.receiveShadow = false;
-  chassisGroup.add(carbonTrimMesh);
+  fallbackChassisGroup.add(carbonTrimMesh);
   for (const g of [
     carbonHoodGeo,
     sDuctSpineGeo,
@@ -864,7 +1229,7 @@ export function buildCarMesh(): CarVisual {
   const darkAccentTrimMesh = new THREE.Mesh(mergeGeometryParts(trimParts, true), darkAccentTrimMat);
   darkAccentTrimMesh.castShadow = false;
   darkAccentTrimMesh.receiveShadow = false;
-  chassisGroup.add(darkAccentTrimMesh);
+  fallbackChassisGroup.add(darkAccentTrimMesh);
   for (const g of [
     sDuctVentGeo,
     centerGrilleGeo,
@@ -899,7 +1264,7 @@ export function buildCarMesh(): CarVisual {
   );
   canopyGlassMesh.castShadow = false;
   canopyGlassMesh.receiveShadow = false;
-  chassisGroup.add(canopyGlassMesh);
+  fallbackChassisGroup.add(canopyGlassMesh);
   greenhouseGeo.dispose();
   mirrorGlassGeo.dispose();
 
@@ -915,7 +1280,7 @@ export function buildCarMesh(): CarVisual {
   );
   headlightLensMesh.castShadow = false;
   headlightLensMesh.receiveShadow = false;
-  chassisGroup.add(headlightLensMesh);
+  fallbackChassisGroup.add(headlightLensMesh);
   coverGeo.dispose();
 
   // 4-Point LED DRLs + Projectors (1 draw call)
@@ -941,7 +1306,7 @@ export function buildCarMesh(): CarVisual {
   const drlMesh = new THREE.Mesh(mergeGeometryParts(drlParts, false), drlMat);
   drlMesh.castShadow = false;
   drlMesh.receiveShadow = false;
-  chassisGroup.add(drlMesh);
+  fallbackChassisGroup.add(drlMesh);
   projGeo.dispose();
   drlPodGeo.dispose();
 
@@ -957,7 +1322,7 @@ export function buildCarMesh(): CarVisual {
   );
   tailLightMesh.castShadow = false;
   tailLightMesh.receiveShadow = false;
-  chassisGroup.add(tailLightMesh);
+  fallbackChassisGroup.add(tailLightMesh);
   barGeo.dispose();
   deckBrakeGeo.dispose();
 
@@ -977,8 +1342,21 @@ export function buildCarMesh(): CarVisual {
     inst.receiveShadow = false;
     inst.frustumCulled = false;
     inst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    group.add(inst);
+    fallbackWheelsGroup.add(inst);
   }
+
+  const glbRefs: GlbCarRefs = {
+    glbActive: false,
+    wheelRigs: [],
+    wheelCoords: WHEEL_SPECS.map((spec) => ({
+      x: spec.x,
+      z: spec.z,
+      radius: spec.radius,
+    })),
+    brakeLightMats: [],
+    brakeDiscMats: [],
+    flashEmissiveMats: [],
+  };
 
   // Pre-allocated contact samples, wheel spin state, and zero-GC scratch transform objects
   const contacts: MutableWheelContactSample[] = WHEEL_SPECS.map((spec) => ({
@@ -999,6 +1377,9 @@ export function buildCarMesh(): CarVisual {
   let hasPrevState = false;
   let prevVx = 0;
   let prevVz = 0;
+  let prevGear = 1;
+  let prevThrottle = 0;
+  let backfireRemainingS = 0;
   let pitch = 0;
   let pitchVel = 0;
   let roll = 0;
@@ -1008,11 +1389,7 @@ export function buildCarMesh(): CarVisual {
   let recoveryFlashActive = false;
 
   const flashSeen = new Set<THREE.Material>();
-  const flashTargets: Array<{
-    mat: THREE.Material;
-    baseTransparent: boolean;
-    baseOpacity: number;
-  }> = [];
+  const flashTargets: FlashTarget[] = [];
   group.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
     if (!mesh.isMesh || !mesh.material) return;
@@ -1028,12 +1405,28 @@ export function buildCarMesh(): CarVisual {
     }
   });
 
+  loadAndIntegrateCarGlb(
+    glbChassisGroup,
+    glbWheelsGroup,
+    fallbackChassisGroup,
+    fallbackWheelsGroup,
+    exhaustRig.group,
+    exhaustRig,
+    glbRefs,
+    flashTargets,
+    flashSeen,
+  );
+
   return {
     group,
     resetMotion(): void {
       hasPrevState = false;
       prevVx = 0;
       prevVz = 0;
+      prevGear = 1;
+      prevThrottle = 0;
+      backfireRemainingS = 0;
+      exhaustRig.group.visible = false;
       pitch = 0;
       pitchVel = 0;
       roll = 0;
@@ -1064,6 +1457,11 @@ export function buildCarMesh(): CarVisual {
         iceGreyMat.emissiveIntensity = 0.25 * (1 - pulse);
         carbonMat.emissive.setHex(0x6ec1ff);
         carbonMat.emissiveIntensity = 0.22 * (1 - pulse);
+        const glbPulseIntensity = 0.24 * (1 - pulse);
+        for (const mat of glbRefs.flashEmissiveMats) {
+          mat.emissive.setHex(0x6ec1ff);
+          mat.emissiveIntensity = glbPulseIntensity;
+        }
         recoveryFlashActive = true;
       } else if (recoveryFlashActive) {
         for (const target of flashTargets) {
@@ -1075,6 +1473,10 @@ export function buildCarMesh(): CarVisual {
         iceGreyMat.emissiveIntensity = 0;
         carbonMat.emissive.setHex(0x000000);
         carbonMat.emissiveIntensity = 0;
+        for (const mat of glbRefs.flashEmissiveMats) {
+          mat.emissive.setHex(0x000000);
+          mat.emissiveIntensity = 0;
+        }
         recoveryFlashActive = false;
       }
 
@@ -1091,10 +1493,29 @@ export function buildCarMesh(): CarVisual {
 
         targetPitch = clamp(-aLong * 0.0018, -0.036, 0.044);
         targetRoll = clamp(aLat * 0.0020, -0.048, 0.048);
+
+        const downshifted = state.gear > 0 && state.gear < prevGear && state.speedMs > 12;
+        const liftOff = prevThrottle > 0.65 && state.throttle < 0.2 && state.rpm > 6200;
+        if (downshifted || liftOff) {
+          backfireRemainingS = 0.14;
+        }
       }
       prevVx = state.velocity.x;
       prevVz = state.velocity.z;
+      prevGear = state.gear;
+      prevThrottle = state.throttle;
       hasPrevState = true;
+
+      if (backfireRemainingS > 0) {
+        backfireRemainingS = Math.max(0, backfireRemainingS - safeDt);
+        const flicker = 0.65 + 0.35 * Math.sin(backfireRemainingS * 180);
+        exhaustRig.group.visible = backfireRemainingS > 0;
+        exhaustRig.material.opacity = 0.85 * flicker;
+        exhaustRig.leftFlame.scale.set(flicker, flicker, 0.6 + 0.7 * flicker);
+        exhaustRig.rightFlame.scale.set(flicker, flicker, 0.6 + 0.7 * flicker);
+      } else if (exhaustRig.group.visible) {
+        exhaustRig.group.visible = false;
+      }
 
       const omega = 13.0;
       const zeta = 0.82;
@@ -1109,23 +1530,28 @@ export function buildCarMesh(): CarVisual {
       chassisGroup.rotation.x = pitch;
       chassisGroup.rotation.z = roll;
 
-      // Active 992 GT3 RS DRS / Airbrake rear wing upper element
       const brakeLevel = clamp(state.brake, 0, 1);
-      const isDrsStraight =
-        state.throttle > 0.7 &&
-        brakeLevel < 0.05 &&
-        state.speedMs > 42 &&
-        Math.abs(state.steer) < 0.16 &&
-        (state.driftState ?? 'idle') === 'idle';
-      const targetFlapAngle =
-        brakeLevel > 0.35 && state.speedMs > 18 ? 0.52 : isDrsStraight ? -0.22 : 0.06;
-      activeFlapAngle += (targetFlapAngle - activeFlapAngle) * (1 - Math.exp(-14 * safeDt));
-      activeWingFlapGroup.rotation.x = activeFlapAngle;
+      if (!glbRefs.glbActive) {
+        // Active 992 GT3 RS DRS / Airbrake rear wing upper element on procedural fallback
+        const isDrsStraight =
+          state.throttle > 0.7 &&
+          brakeLevel < 0.05 &&
+          state.speedMs > 42 &&
+          Math.abs(state.steer) < 0.16 &&
+          (state.driftState ?? 'idle') === 'idle';
+        const targetFlapAngle =
+          brakeLevel > 0.35 && state.speedMs > 18 ? 0.52 : isDrsStraight ? -0.22 : 0.06;
+        activeFlapAngle += (targetFlapAngle - activeFlapAngle) * (1 - Math.exp(-14 * safeDt));
+        activeWingFlapGroup.rotation.x = activeFlapAngle;
+      }
 
-      // Full-width 992 LED taillight bar flares brightly under braking
+      // Taillight bar / rear brake lights flare brightly under braking
       const targetTailIntensity = 0.72 + brakeLevel * 7.0;
       tailLightMat.emissiveIntensity +=
         (targetTailIntensity - tailLightMat.emissiveIntensity) * Math.min(1, safeDt * 22);
+      for (const mat of glbRefs.brakeLightMats) {
+        mat.emissiveIntensity = tailLightMat.emissiveIntensity;
+      }
 
       if (brakeLevel > 0.25 && state.speedMs > 10) {
         brakeHeat = clamp(brakeHeat + safeDt * (0.45 + brakeLevel * 0.65), 0, 1);
@@ -1133,59 +1559,70 @@ export function buildCarMesh(): CarVisual {
         brakeHeat = clamp(brakeHeat - safeDt * 0.42, 0, 1);
       }
       brakeDiscMat.emissiveIntensity = brakeHeat * 2.4;
+      for (const mat of glbRefs.brakeDiscMats) {
+        mat.emissiveIntensity = brakeDiscMat.emissiveIntensity;
+      }
 
-      // Update 4 instanced wheels + contact patches (zero allocations)
+      // Update wheels + contact patches (zero allocations)
       const steerVisual = -state.steer * 0.42;
       const cosYaw = Math.cos(state.yaw);
       const sinYaw = Math.sin(state.yaw);
+      const useGlbWheels = glbRefs.glbActive && glbRefs.wheelRigs.length === WHEEL_SPECS.length;
 
       for (let i = 0; i < WHEEL_SPECS.length; i++) {
         const spec = WHEEL_SPECS[i];
+        const coords = glbRefs.glbActive ? glbRefs.wheelCoords[i] : spec;
         const ws = state.wheels[spec.id];
         const omegaWheel =
           Math.abs(ws.angularVelocityRadS) > 0.01
             ? ws.angularVelocityRadS
-            : state.speedMs / spec.radius;
+            : state.speedMs / coords.radius;
         wheelSpinAngle[i] += omegaWheel * dt;
 
-        const baseYaw = spec.isLeft ? 0 : Math.PI;
-        const wheelYaw = baseYaw + (spec.steerable ? steerVisual : 0);
-        const spinSign = spec.isLeft ? 1 : -1;
-        const outboardSign = spec.isLeft ? 1 : -1;
+        if (useGlbWheels) {
+          const rig = glbRefs.wheelRigs[i];
+          rig.steerPivot.rotation.y = rig.steerable ? steerVisual : 0;
+          rig.spinPivot.rotation.x = wheelSpinAngle[i];
+        } else {
+          const baseYaw = spec.isLeft ? 0 : Math.PI;
+          const wheelYaw = baseYaw + (spec.steerable ? steerVisual : 0);
+          const spinSign = spec.isLeft ? 1 : -1;
+          const outboardSign = spec.isLeft ? 1 : -1;
 
-        scratchPos.set(spec.x, spec.radius, spec.z);
+          scratchPos.set(spec.x, spec.radius, spec.z);
 
-        // Tire & rim spin together
-        scratchEuler.set(spinSign * wheelSpinAngle[i], wheelYaw, 0, 'YXZ');
-        scratchQuat.setFromEuler(scratchEuler);
+          // Tire & rim spin together
+          scratchEuler.set(spinSign * wheelSpinAngle[i], wheelYaw, 0, 'YXZ');
+          scratchQuat.setFromEuler(scratchEuler);
 
-        const tireRScale = spec.radius / BASE_TIRE_RADIUS;
-        scratchScale.set(spec.width / BASE_TIRE_WIDTH, tireRScale, tireRScale);
-        scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
-        tiresInstanced.setMatrixAt(i, scratchMatrix);
+          const tireRScale = spec.radius / BASE_TIRE_RADIUS;
+          scratchScale.set(spec.width / BASE_TIRE_WIDTH, tireRScale, tireRScale);
+          scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
+          tiresInstanced.setMatrixAt(i, scratchMatrix);
 
-        const rimRScale = (spec.radius * spec.rimRatio) / BASE_RIM_RADIUS;
-        scratchScale.set(spec.width / BASE_TIRE_WIDTH, rimRScale, rimRScale);
-        scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
-        rimsInstanced.setMatrixAt(i, scratchMatrix);
+          const rimRScale = (spec.radius * spec.rimRatio) / BASE_RIM_RADIUS;
+          scratchScale.set(spec.width / BASE_TIRE_WIDTH, rimRScale, rimRScale);
+          scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
+          rimsInstanced.setMatrixAt(i, scratchMatrix);
 
-        // Disc spins with slight outboard offset
-        scratchPos.set(spec.x + outboardSign * 0.015, spec.radius, spec.z);
-        scratchScale.set(1, rimRScale, rimRScale);
-        scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
-        discsInstanced.setMatrixAt(i, scratchMatrix);
+          // Disc spins with slight outboard offset
+          scratchPos.set(spec.x + outboardSign * 0.015, spec.radius, spec.z);
+          scratchScale.set(1, rimRScale, rimRScale);
+          scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
+          discsInstanced.setMatrixAt(i, scratchMatrix);
 
-        // Caliper is non-spinning in pivot frame
-        const caliperPitch = spec.isFront ? 0.10 : Math.PI - 0.12;
-        scratchEuler.set(caliperPitch, wheelYaw, 0, 'YXZ');
-        scratchQuat.setFromEuler(scratchEuler);
-        scratchPos.set(spec.x + outboardSign * 0.022, spec.radius, spec.z);
-        scratchScale.set(1, rimRScale, rimRScale);
-        scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
-        calipersInstanced.setMatrixAt(i, scratchMatrix);
+          // Caliper is non-spinning in pivot frame
+          const caliperPitch = spec.isFront ? 0.10 : Math.PI - 0.12;
+          scratchEuler.set(caliperPitch, wheelYaw, 0, 'YXZ');
+          scratchQuat.setFromEuler(scratchEuler);
+          scratchPos.set(spec.x + outboardSign * 0.022, spec.radius, spec.z);
+          scratchScale.set(1, rimRScale, rimRScale);
+          scratchMatrix.compose(scratchPos, scratchQuat, scratchScale);
+          calipersInstanced.setMatrixAt(i, scratchMatrix);
+        }
 
-        const wx = state.position.x + spec.x * cosYaw + spec.z * sinYaw;
-        const wz = state.position.z - spec.x * sinYaw + spec.z * cosYaw;
+        const wx = state.position.x + coords.x * cosYaw + coords.z * sinYaw;
+        const wz = state.position.z - coords.x * sinYaw + coords.z * cosYaw;
 
         const sample = contacts[i];
         sample.worldPos.set(wx, 0, wz);
@@ -1195,10 +1632,12 @@ export function buildCarMesh(): CarVisual {
         sample.speedMs = state.speedMs;
       }
 
-      tiresInstanced.instanceMatrix.needsUpdate = true;
-      rimsInstanced.instanceMatrix.needsUpdate = true;
-      discsInstanced.instanceMatrix.needsUpdate = true;
-      calipersInstanced.instanceMatrix.needsUpdate = true;
+      if (!useGlbWheels) {
+        tiresInstanced.instanceMatrix.needsUpdate = true;
+        rimsInstanced.instanceMatrix.needsUpdate = true;
+        discsInstanced.instanceMatrix.needsUpdate = true;
+        calipersInstanced.instanceMatrix.needsUpdate = true;
+      }
 
       return contacts;
     },

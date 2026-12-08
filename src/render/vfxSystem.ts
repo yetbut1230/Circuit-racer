@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { clamp, type GraphicsQuality, type SurfaceType, type VehicleState } from '../contracts/index';
 import type { VfxSystem, WheelContactSample } from './types';
 
-const MAX_SKID_QUADS = 600;
+const MAX_SKID_QUADS = 400;
 const SKID_Y = 0.015;
 const SKID_MIN_STEP_SQ = 0.04; // 0.20m minimum quad length
 const SKID_MAX_STEP_SQ = 9.0;  // 3.0m teleport cutoff
@@ -242,7 +242,8 @@ export function createVfxSystem(): VfxSystem {
 
     update(contacts: readonly WheelContactSample[], state: VehicleState, dt: number): void {
       const safeDt = clamp(dt, 0, 0.05);
-      let skidDirty = false;
+      let dirtyStartQuad = -1;
+      let dirtyQuadCount = 0;
       const isDrifting = state.driftState === 'initiating' || state.driftState === 'drifting';
       const driftIntensity = clamp(state.driftIntensity ?? 0, 0, 1);
       const driftStage = state.driftStage ?? 'none';
@@ -282,9 +283,12 @@ export function createVfxSystem(): VfxSystem {
                 : Math.max(absSlipRatio, absSlipAngle);
               const alpha = clamp((slipIntensity - 0.13) * 2.1 + (isRearDrift ? stageAlphaBoost : 0), 0.18, 0.85);
 
+              if (dirtyQuadCount === 0) {
+                dirtyStartQuad = skidHead;
+              }
+              dirtyQuadCount++;
               writeSkidQuad(prev.x, prev.z, c.worldPos.x, c.worldPos.z, latX, latZ, alpha);
               prev.copy(c.worldPos);
-              skidDirty = true;
             }
           } else {
             prevContacts[i].copy(c.worldPos);
@@ -325,7 +329,19 @@ export function createVfxSystem(): VfxSystem {
         }
       }
 
-      if (skidDirty) {
+      if (dirtyQuadCount > 0 && dirtyStartQuad >= 0) {
+        const count = Math.min(dirtyQuadCount, MAX_SKID_QUADS);
+        const tailQuads = Math.min(count, MAX_SKID_QUADS - dirtyStartQuad);
+        const wrapQuads = count - tailQuads;
+
+        posAttr.clearUpdateRanges();
+        colAttr.clearUpdateRanges();
+        posAttr.addUpdateRange(dirtyStartQuad * 12, tailQuads * 12);
+        colAttr.addUpdateRange(dirtyStartQuad * 16, tailQuads * 16);
+        if (wrapQuads > 0) {
+          posAttr.addUpdateRange(0, wrapQuads * 12);
+          colAttr.addUpdateRange(0, wrapQuads * 16);
+        }
         posAttr.needsUpdate = true;
         colAttr.needsUpdate = true;
       }
@@ -374,6 +390,8 @@ export function createVfxSystem(): VfxSystem {
       skidHead = 0;
       positions.fill(0);
       colors.fill(0);
+      posAttr.clearUpdateRanges();
+      colAttr.clearUpdateRanges();
       posAttr.needsUpdate = true;
       colAttr.needsUpdate = true;
 

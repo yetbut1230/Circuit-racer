@@ -322,6 +322,9 @@ export class HudController {
   private lastBestTime = '';
   private lastDeltaText = '';
   private lastDeltaClass = '';
+  private lastDeltaSign: 'faster' | 'slower' | 'neutral' = 'neutral';
+  private lastDeltaNull = true;
+  private lastDeltaRenderMs = -Infinity;
   private lastSectorText = '';
   private lastRankPos = '';
   private lastRankTotal = '';
@@ -927,9 +930,22 @@ export class HudController {
     }
 
     const delta = formatDeltaMs(race.liveDeltaMs);
-    if (delta.text !== this.lastDeltaText) {
+    const deltaIsNull = race.liveDeltaMs === null;
+    const deltaSignChanged = delta.sign !== this.lastDeltaSign;
+    const deltaNullChanged = deltaIsNull !== this.lastDeltaNull;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (
+      delta.text !== this.lastDeltaText &&
+      (deltaSignChanged || deltaNullChanged || nowMs - this.lastDeltaRenderMs >= 65)
+    ) {
       this.lastDeltaText = delta.text;
+      this.lastDeltaSign = delta.sign;
+      this.lastDeltaNull = deltaIsNull;
+      this.lastDeltaRenderMs = nowMs;
       this.deltaEl.textContent = delta.text;
+    } else if (deltaNullChanged || deltaSignChanged) {
+      this.lastDeltaSign = delta.sign;
+      this.lastDeltaNull = deltaIsNull;
     }
     const deltaClass = `hud-delta ${delta.sign}`;
     if (deltaClass !== this.lastDeltaClass) {

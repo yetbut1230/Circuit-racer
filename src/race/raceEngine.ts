@@ -8,9 +8,10 @@ import type { TrackQuery } from '../contracts/track';
 import type { VehicleState } from '../contracts/vehicle';
 import {
   GhostRecorder,
+  createGhostPlaybackCursor,
   loadGhostReplay,
   sampleGhostAtTime,
-  saveGhostReplay,
+  saveGhostReplayDeferred,
 } from './ghostSystem';
 import { LapTracker, type LapStepResult } from './lapTracker';
 import { evaluateTrackLimits, type TrackLimitOptions } from './trackLimits';
@@ -28,6 +29,7 @@ class StandardRaceEngine implements RaceEngine {
   private readonly trackLimitOptions?: TrackLimitOptions;
   private readonly lapTracker: LapTracker;
   private readonly ghostRecorder: GhostRecorder;
+  private readonly ghostCursor = createGhostPlaybackCursor();
 
   private loadedTrackId: string | null = null;
   private bestGhost: GhostReplay | null = null;
@@ -61,6 +63,8 @@ class StandardRaceEngine implements RaceEngine {
   reset(): void {
     this.lapTracker.reset(true);
     this.ghostRecorder.reset();
+    this.ghostCursor.timeIndex = 0;
+    this.ghostCursor.arcIndex = 0;
     this.offTrackWarningActive = false;
     this.latestState = this.toSessionState(this.lapTracker.getSnapshot(), null);
   }
@@ -95,10 +99,12 @@ class StandardRaceEngine implements RaceEngine {
         );
         this.bestGhost = replay;
         if (this.storage) {
-          saveGhostReplay(this.storage, replay);
+          saveGhostReplayDeferred(this.storage, replay);
         }
       }
       this.ghostRecorder.reset();
+      this.ghostCursor.timeIndex = 0;
+      this.ghostCursor.arcIndex = 0;
     }
 
     const ghostSample =
@@ -107,6 +113,7 @@ class StandardRaceEngine implements RaceEngine {
             this.bestGhost.frames,
             stepResult.currentLapTimeMs / 1000,
             track,
+            this.ghostCursor,
           )
         : null;
 
@@ -122,6 +129,8 @@ class StandardRaceEngine implements RaceEngine {
     const loaded = loadGhostReplay(this.storage, trackId);
     if (loaded) {
       this.bestGhost = loaded;
+      this.ghostCursor.timeIndex = 0;
+      this.ghostCursor.arcIndex = 0;
       this.lapTracker.setBestLapTimeMs(loaded.lapTimeMs);
     }
   }

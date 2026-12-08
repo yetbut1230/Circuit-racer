@@ -2,6 +2,7 @@ import { clamp, type AudioTelemetry, type RacePhase } from '../contracts/index';
 
 const LOW_SAMPLE_URL = '/audio/gt3rs_low.wav';
 const HIGH_SAMPLE_URL = '/audio/gt3rs_high.wav';
+const DRIFT_SAMPLE_URL = '/audio/drift_screech.wav';
 const LOW_SAMPLE_BASE_RPM = 2320;
 const HIGH_SAMPLE_BASE_RPM = 5360;
 const CROSSFADE_START_RPM = 3200;
@@ -27,14 +28,17 @@ export class SoundEngine {
   private fallbackOsc1: OscillatorNode | null = null;
   private fallbackOsc2: OscillatorNode | null = null;
 
-  // Tire slip & kerb/gravel rumble
-  private tireGain: GainNode | null = null;
+  // Tire drift screech sample & kerb/gravel rumble
+  private driftSource: AudioBufferSourceNode | null = null;
+  private driftGain: GainNode | null = null;
+  private fallbackTireSource: AudioBufferSourceNode | null = null;
   private kerbOsc: OscillatorNode | null = null;
   private kerbGain: GainNode | null = null;
 
   private muted = false;
   private initialized = false;
   private sampleState: SampleLoadState = 'idle';
+  private driftSampleState: SampleLoadState = 'idle';
   private lastCountdownLights = 0;
   private lastPhase: RacePhase = 'countdown';
   private hasTelemetry = false;
@@ -71,6 +75,9 @@ export class SoundEngine {
     if (this.sampleState === 'idle') {
       void this.loadEngineSamples(this.ctx);
     }
+    if (this.driftSampleState === 'idle') {
+      void this.loadDriftSample(this.ctx);
+    }
   }
 
   private setupGraph(ctx: AudioContext): void {
@@ -104,30 +111,10 @@ export class SoundEngine {
     this.engineCutGain.connect(this.engineGain);
     this.engineGain.connect(this.masterGain);
 
-    // Tire slip noise
-    const bufferSize = ctx.sampleRate * 2;
-    const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = noiseBuffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
-
-    const tireSrc = ctx.createBufferSource();
-    tireSrc.buffer = noiseBuffer;
-    tireSrc.loop = true;
-
-    const tireFilter = ctx.createBiquadFilter();
-    tireFilter.type = 'bandpass';
-    tireFilter.frequency.value = 1150;
-    tireFilter.Q.value = 1.4;
-
-    this.tireGain = ctx.createGain();
-    this.tireGain.gain.value = 0;
-
-    tireSrc.connect(tireFilter);
-    tireFilter.connect(this.tireGain);
-    this.tireGain.connect(this.masterGain);
-    tireSrc.start();
+    // Drift tire screech gain bus (persistent sample buffer connects asynchronously)
+    this.driftGain = ctx.createGain();
+    this.driftGain.gain.value = 0;
+    this.driftGain.connect(this.masterGain);
 
     // Kerb / gravel rumble
     this.kerbOsc = ctx.createOscillator();
@@ -225,6 +212,61 @@ export class SoundEngine {
     this.fallbackOsc2 = osc2;
   }
 
+  private async loadDriftSample(ctx: AudioContext): Promise<void> {
+    this.driftSampleState = 'loading';
+    try {
+      const res = await fetch(DRIFT_SAMPLE_URL, { cache: 'no-cache' });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const rawBuf = await res.arrayBuffer();
+      const audioBuf = await ctx.decodeAudioData(rawBuf);
+
+      if (!this.ctx || this.ctx !== ctx || !this.driftGain) {
+        return;
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.loop = true;
+      src.playbackRate.value = 1.0;
+      src.connect(this.driftGain);
+      src.start();
+
+      this.driftSource = src;
+      this.driftSampleState = 'loaded';
+    } catch {
+      if (!this.ctx || this.ctx !== ctx || !this.driftGain) return;
+      this.activateFallbackTireNoise(ctx);
+    }
+  }
+
+  private activateFallbackTireNoise(ctx: AudioContext): void {
+    if (!this.driftGain || this.fallbackTireSource) return;
+    this.driftSampleState = 'fallback';
+
+    const bufferSize = ctx.sampleRate * 2;
+    const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = noiseBuffer;
+    src.loop = true;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.value = 1150;
+    filter.Q.value = 1.4;
+
+    src.connect(filter);
+    filter.connect(this.driftGain);
+    src.start();
+    this.fallbackTireSource = src;
+  }
+
   public setMuted(muted: boolean): void {
     this.muted = muted;
     if (this.masterGain && this.ctx) {
@@ -292,9 +334,39 @@ export class SoundEngine {
     }
 
     const slipMag = Math.max(telemetry.maxLateralSlip, telemetry.maxLongitudinalSlip);
-    const tireLevel =
-      telemetry.speedMs > 3 ? clamp((slipMag - 0.08) * 0.9, 0, 0.42) : 0;
-    this.tireGain?.gain.setTargetAtTime(tireLevel, now, 0.03);
+    const speedFactor = clamp((telemetry.speedMs - 5) / 28, 0, 1);
+    const angleNorm = clamp((telemetry.driftAngleDeg ?? 0) / 48, 0, 1);
+    const driftIntensity = clamp(telemetry.driftIntensity ?? 0, 0, 1);
+    const driftStage = telemetry.driftStage ?? 'none';
+    const isDrifting =
+      driftStage !== 'none' ||
+      telemetry.driftState === 'initiating' ||
+      telemetry.driftState === 'drifting';
+    const onHardSurface = telemetry.surface !== 'grass' && telemetry.surface !== 'gravel';
+
+    let driftVolume = 0;
+    if (!this.muted && telemetry.speedMs > 4 && onHardSurface) {
+      if (isDrifting) {
+        if (driftStage === 'out_of_control') {
+          driftVolume = (0.31 + 0.10 * angleNorm) * (0.65 + 0.35 * speedFactor);
+        } else if (driftStage === 'high_risk') {
+          driftVolume = (0.22 + 0.10 * angleNorm) * (0.55 + 0.45 * speedFactor);
+        } else if (driftStage === 'safe') {
+          driftVolume = (0.12 + 0.10 * Math.max(angleNorm, driftIntensity)) * (0.45 + 0.55 * speedFactor);
+        } else {
+          driftVolume = 0.10 * speedFactor * Math.max(0.4, driftIntensity);
+        }
+      } else if (slipMag >= 0.24 && telemetry.speedMs > 6) {
+        driftVolume = clamp((slipMag - 0.22) * 0.45, 0, 0.16) * speedFactor;
+      }
+    }
+
+    const driftTau = driftVolume > 0.001 ? 0.045 : 0.06;
+    this.driftGain?.gain.setTargetAtTime(clamp(driftVolume, 0, 0.41), now, driftTau);
+    if (this.driftSource && this.driftSampleState === 'loaded') {
+      const targetRate = clamp(0.92 + speedFactor * 0.12 + angleNorm * 0.08, 0.92, 1.12);
+      this.driftSource.playbackRate.setTargetAtTime(targetRate, now, 0.05);
+    }
 
     const rumbleSurface =
       telemetry.surface === 'kerb' || telemetry.surface === 'gravel' || telemetry.surface === 'grass';
@@ -337,6 +409,8 @@ export class SoundEngine {
     try {
       this.lowSource?.stop();
       this.highSource?.stop();
+      this.driftSource?.stop();
+      this.fallbackTireSource?.stop();
       this.fallbackOsc1?.stop();
       this.fallbackOsc2?.stop();
     } catch {
@@ -344,6 +418,8 @@ export class SoundEngine {
     }
     this.lowSource = null;
     this.highSource = null;
+    this.driftSource = null;
+    this.fallbackTireSource = null;
     this.fallbackOsc1 = null;
     this.fallbackOsc2 = null;
     if (this.ctx) {
@@ -352,5 +428,6 @@ export class SoundEngine {
     }
     this.initialized = false;
     this.sampleState = 'idle';
+    this.driftSampleState = 'idle';
   }
 }

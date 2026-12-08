@@ -2,7 +2,11 @@ import { wrapArcLength } from '../contracts/math';
 import type { GhostFrame, RacePhase } from '../contracts/race';
 import type { TrackQuery } from '../contracts/track';
 import type { VehicleState } from '../contracts/vehicle';
-import { sampleGhostAtArcLength } from './ghostSystem';
+import {
+  createGhostPlaybackCursor,
+  sampleGhostTimeAtArcLength,
+  type GhostPlaybackCursor,
+} from './ghostSystem';
 
 export interface LapTrackerOptions {
   totalLaps?: number;
@@ -35,7 +39,7 @@ const DEFAULT_COUNTDOWN_SECONDS = 5;
 
 function resolveVehicleArcLength(vehicle: VehicleState, track: TrackQuery): number {
   const totalLength = track.definition.totalLength;
-  const frenetS = track.worldToFrenet(vehicle.position).s;
+  const frenetS = track.worldToFrenet(vehicle.position, vehicle.s).s;
   if (frenetS !== 0 || vehicle.s === 0) {
     return wrapArcLength(frenetS, totalLength);
   }
@@ -60,15 +64,16 @@ export function computeLiveDeltaMs(
   currentS: number,
   referenceFrames: readonly GhostFrame[] | null,
   track: TrackQuery,
+  cursor?: GhostPlaybackCursor,
 ): number | null {
   if (phase !== 'running' || !referenceFrames || referenceFrames.length === 0) {
     return null;
   }
-  const refSample = sampleGhostAtArcLength(referenceFrames, currentS, track);
-  if (!refSample) {
+  const refTimeS = sampleGhostTimeAtArcLength(referenceFrames, currentS, track, cursor);
+  if (refTimeS === null) {
     return null;
   }
-  return currentLapTimeMs - refSample.timeS * 1000;
+  return currentLapTimeMs - refTimeS * 1000;
 }
 
 export class LapTracker {
@@ -89,6 +94,7 @@ export class LapTracker {
 
   private prevS: number | null = null;
   private lapProgressS = 0;
+  private readonly deltaCursor: GhostPlaybackCursor = createGhostPlaybackCursor();
 
   constructor(options: LapTrackerOptions = {}) {
     this.totalLaps = options.totalLaps ?? DEFAULT_TOTAL_LAPS;
@@ -130,6 +136,7 @@ export class LapTracker {
     this.lapValid = true;
     this.prevS = null;
     this.lapProgressS = 0;
+    this.deltaCursor.arcIndex = 0;
   }
 
   step(
@@ -243,6 +250,7 @@ export class LapTracker {
           this.sectorTimesMs = [null, null, null];
           this.lapValid = true;
           this.lapProgressS = currentS;
+          this.deltaCursor.arcIndex = 0;
         }
       }
     }
@@ -257,6 +265,7 @@ export class LapTracker {
           currentS,
           referenceFrames,
           track,
+          this.deltaCursor,
         );
 
     return this.buildResult(

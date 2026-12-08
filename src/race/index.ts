@@ -7,11 +7,16 @@ export {
   GHOST_SAMPLE_INTERVAL_S,
   GhostRecorder,
   clearGhostReplay,
+  createGhostPlaybackCursor,
   getGhostStorageKey,
   loadGhostReplay,
   sampleGhostAtArcLength,
   sampleGhostAtTime,
+  sampleGhostTimeAtArcLength,
   saveGhostReplay,
+  saveGhostReplayDeferred,
+  serializeGhostReplay,
+  type GhostPlaybackCursor,
 } from './ghostSystem';
 export {
   LapTracker,

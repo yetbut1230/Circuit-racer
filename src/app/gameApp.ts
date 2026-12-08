@@ -99,6 +99,10 @@ function fillAudioTelemetry(
   out.absActive = FL.absActive || FR.absActive || RL.absActive || RR.absActive;
   out.tcActive = FL.tcActive || FR.tcActive || RL.tcActive || RR.tcActive;
   out.muted = muted;
+  out.driftState = vehicle.driftState;
+  out.driftStage = vehicle.driftStage;
+  out.driftAngleDeg = vehicle.driftAngleDeg;
+  out.driftIntensity = vehicle.driftIntensity;
   return out;
 }
 
@@ -406,6 +410,11 @@ export class GameApp {
           }
         : rawVehicleState;
     const raceState = this.race.getState();
+    const drivingInputActive =
+      !this.paused &&
+      (polled.throttle > 0.05 ||
+        Math.abs(polled.steer) > 0.05 ||
+        (polled.handbrake ?? 0) > 0.05);
     const frameState: RenderFrameState = {
       vehicle: vehicleState,
       race: raceState,
@@ -418,6 +427,7 @@ export class GameApp {
       fps: this.smoothedFps,
       hudHidden: this.hudHidden,
       paused: this.paused,
+      drivingInputActive,
       recoveryFlashRemainingS: this.recoverFlashS,
       recoveryCooldownRatio: this.recoverCooldownS / RECOVERY_COOLDOWN_S,
       recoveryNoticeActive: this.recoverToastS > 0,

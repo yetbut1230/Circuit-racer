@@ -61,7 +61,7 @@ export function evaluateTrackLimits(
 
     if (!offTrack) {
       const wheelPos = getWheelWorldPosition(vehicle, id, halfWheelbaseM, halfTrackWidthM);
-      const sampled = track.sampleSurface(wheelPos);
+      const sampled = track.sampleSurface(wheelPos, vehicle.s);
       offTrack = isOffTrackSurface(sampled.surface);
     }
 

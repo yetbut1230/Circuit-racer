@@ -8,15 +8,61 @@ import {
   type VehicleState,
 } from '../contracts/index';
 
+const MIN_ORBIT_PITCH = THREE.MathUtils.degToRad(6);
+const MAX_ORBIT_PITCH = THREE.MathUtils.degToRad(55);
+const DEFAULT_ORBIT_PITCH = THREE.MathUtils.degToRad(15);
+const ORBIT_MAX_SPEED_MS = 25 / 3.6;
+const FIXED_ORBIT_RADIUS_M = 5.45;
+
 export class CameraRig {
   private readonly currentPos = new THREE.Vector3(0, 3, -6);
   private readonly currentLook = new THREE.Vector3(0, 0.8, 4);
   private readonly targetPos = new THREE.Vector3();
   private readonly targetLook = new THREE.Vector3();
+  private readonly orbitPos = new THREE.Vector3();
+  private readonly orbitLook = new THREE.Vector3();
   private initialized = false;
   private lookAheadSide = 0;
   private chaseHeading = 0;
   private shakeTime = 0;
+  private lastMode: CameraMode = 'chase';
+
+  private orbitActive = false;
+  private orbitDragging = false;
+  private orbitYaw = 0;
+  private orbitPitch = DEFAULT_ORBIT_PITCH;
+  private orbitBlend = 0;
+
+  public beginOrbit(): void {
+    if (!this.orbitActive) {
+      this.orbitActive = true;
+      this.orbitYaw = 0;
+      this.orbitPitch = DEFAULT_ORBIT_PITCH;
+      this.orbitBlend = 1;
+    }
+    this.orbitDragging = true;
+  }
+
+  public dragOrbit(deltaX: number, deltaY: number): void {
+    if (!this.orbitActive) {
+      this.beginOrbit();
+    }
+    this.orbitYaw -= deltaX * 0.0065;
+    this.orbitPitch = clamp(this.orbitPitch + deltaY * 0.0052, MIN_ORBIT_PITCH, MAX_ORBIT_PITCH);
+    this.orbitBlend = 1;
+  }
+
+  public endOrbit(): void {
+    this.orbitDragging = false;
+  }
+
+  public resetOrbit(): void {
+    this.orbitActive = false;
+    this.orbitDragging = false;
+    this.orbitYaw = 0;
+    this.orbitPitch = DEFAULT_ORBIT_PITCH;
+    this.orbitBlend = 0;
+  }
 
   public reset(vehicle: VehicleState): void {
     const fwd = forwardFromYaw(vehicle.yaw);
@@ -33,6 +79,7 @@ export class CameraRig {
     this.lookAheadSide = 0;
     this.chaseHeading = vehicle.yaw;
     this.shakeTime = 0;
+    this.resetOrbit();
     this.initialized = true;
   }
 
@@ -41,9 +88,14 @@ export class CameraRig {
     vehicle: VehicleState,
     mode: CameraMode,
     dt: number,
+    orbitLocked = false,
   ): void {
     if (!this.initialized) {
       this.reset(vehicle);
+    }
+    if (mode !== this.lastMode) {
+      this.resetOrbit();
+      this.lastMode = mode;
     }
 
     const safeDt = clamp(dt, 1 / 240, 0.05);
@@ -120,8 +172,36 @@ export class CameraRig {
         vehicle.position.z + chaseFwd.z * 8.5 + chaseRight.z * this.lookAheadSide,
       );
 
-      const posAlpha = 1 - Math.exp(-10.5 * safeDt);
-      const lookAlpha = 1 - Math.exp(-14.0 * safeDt);
+      if (this.orbitActive) {
+        if (orbitLocked || vehicle.speedMs > ORBIT_MAX_SPEED_MS) {
+          this.orbitDragging = false;
+          this.orbitYaw = normalizeAngle(this.orbitYaw) * Math.exp(-6.0 * safeDt);
+          this.orbitPitch += (DEFAULT_ORBIT_PITCH - this.orbitPitch) * (1 - Math.exp(-6.0 * safeDt));
+          this.orbitBlend *= Math.exp(-6.0 * safeDt);
+          if (Math.abs(this.orbitYaw) < 0.006 && this.orbitBlend < 0.015) {
+            this.resetOrbit();
+          }
+        }
+
+        if (this.orbitActive) {
+          const horizDist = FIXED_ORBIT_RADIUS_M * Math.cos(this.orbitPitch);
+          const theta = this.chaseHeading + this.orbitYaw;
+          this.orbitPos.set(
+            vehicle.position.x - Math.sin(theta) * horizDist,
+            Math.max(
+              vehicle.position.y + 0.35,
+              vehicle.position.y + 0.78 + Math.sin(this.orbitPitch) * FIXED_ORBIT_RADIUS_M,
+            ),
+            vehicle.position.z - Math.cos(theta) * horizDist,
+          );
+          this.orbitLook.set(vehicle.position.x, vehicle.position.y + 0.78, vehicle.position.z);
+          this.targetPos.lerp(this.orbitPos, this.orbitBlend);
+          this.targetLook.lerp(this.orbitLook, this.orbitBlend);
+        }
+      }
+
+      const posAlpha = 1 - Math.exp(-(this.orbitDragging ? 26.0 : 10.5) * safeDt);
+      const lookAlpha = 1 - Math.exp(-(this.orbitDragging ? 26.0 : 14.0) * safeDt);
       this.currentPos.lerp(this.targetPos, posAlpha);
       this.currentLook.lerp(this.targetLook, lookAlpha);
 
