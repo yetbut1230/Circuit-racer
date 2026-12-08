@@ -1,0 +1,356 @@
+import { clamp, type AudioTelemetry, type RacePhase } from '../contracts/index';
+
+const LOW_SAMPLE_URL = '/audio/gt3rs_low.wav';
+const HIGH_SAMPLE_URL = '/audio/gt3rs_high.wav';
+const LOW_SAMPLE_BASE_RPM = 2320;
+const HIGH_SAMPLE_BASE_RPM = 5360;
+const CROSSFADE_START_RPM = 3200;
+const CROSSFADE_END_RPM = 5800;
+const MASTER_VOLUME = 0.42;
+
+type SampleLoadState = 'idle' | 'loading' | 'loaded' | 'fallback';
+
+export class SoundEngine {
+  private ctx: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+
+  // Dual-layer sample playback graph
+  private lowSource: AudioBufferSourceNode | null = null;
+  private highSource: AudioBufferSourceNode | null = null;
+  private lowLayerGain: GainNode | null = null;
+  private highLayerGain: GainNode | null = null;
+  private engineLowpass: BiquadFilterNode | null = null;
+  private engineCutGain: GainNode | null = null;
+  private engineGain: GainNode | null = null;
+
+  // Minimal fallback oscillators (only activated if WAV fetch/decode fails)
+  private fallbackOsc1: OscillatorNode | null = null;
+  private fallbackOsc2: OscillatorNode | null = null;
+
+  // Tire slip & kerb/gravel rumble
+  private tireGain: GainNode | null = null;
+  private kerbOsc: OscillatorNode | null = null;
+  private kerbGain: GainNode | null = null;
+
+  private muted = false;
+  private initialized = false;
+  private sampleState: SampleLoadState = 'idle';
+  private lastCountdownLights = 0;
+  private lastPhase: RacePhase = 'countdown';
+  private hasTelemetry = false;
+  private prevGear = 1;
+
+  private readonly onGesture = (): void => {
+    this.unlock();
+  };
+
+  constructor() {
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', this.onGesture, { passive: true });
+      window.addEventListener('touchstart', this.onGesture, { passive: true });
+      window.addEventListener('keydown', this.onGesture, { passive: true });
+    }
+  }
+
+  public unlock(): void {
+    if (typeof window === 'undefined') return;
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    if (!this.ctx) {
+      this.ctx = new AudioCtx();
+      this.setupGraph(this.ctx);
+    }
+
+    if (this.ctx.state !== 'running') {
+      void this.ctx.resume();
+    }
+
+    if (this.sampleState === 'idle') {
+      void this.loadEngineSamples(this.ctx);
+    }
+  }
+
+  private setupGraph(ctx: AudioContext): void {
+    if (this.initialized) return;
+    this.initialized = true;
+
+    this.masterGain = ctx.createGain();
+    this.masterGain.gain.value = this.muted ? 0 : MASTER_VOLUME;
+    this.masterGain.connect(ctx.destination);
+
+    // Lightweight sample engine bus: low/high layer gains -> throttle lowpass -> PDK shift cut -> engineGain -> master
+    this.lowLayerGain = ctx.createGain();
+    this.lowLayerGain.gain.value = 1.0;
+    this.highLayerGain = ctx.createGain();
+    this.highLayerGain.gain.value = 0.0;
+
+    this.engineLowpass = ctx.createBiquadFilter();
+    this.engineLowpass.type = 'lowpass';
+    this.engineLowpass.frequency.value = 1400;
+    this.engineLowpass.Q.value = 0.85;
+
+    this.engineCutGain = ctx.createGain();
+    this.engineCutGain.gain.value = 1.0;
+
+    this.engineGain = ctx.createGain();
+    this.engineGain.gain.value = 0.0;
+
+    this.lowLayerGain.connect(this.engineLowpass);
+    this.highLayerGain.connect(this.engineLowpass);
+    this.engineLowpass.connect(this.engineCutGain);
+    this.engineCutGain.connect(this.engineGain);
+    this.engineGain.connect(this.masterGain);
+
+    // Tire slip noise
+    const bufferSize = ctx.sampleRate * 2;
+    const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = Math.random() * 2 - 1;
+    }
+
+    const tireSrc = ctx.createBufferSource();
+    tireSrc.buffer = noiseBuffer;
+    tireSrc.loop = true;
+
+    const tireFilter = ctx.createBiquadFilter();
+    tireFilter.type = 'bandpass';
+    tireFilter.frequency.value = 1150;
+    tireFilter.Q.value = 1.4;
+
+    this.tireGain = ctx.createGain();
+    this.tireGain.gain.value = 0;
+
+    tireSrc.connect(tireFilter);
+    tireFilter.connect(this.tireGain);
+    this.tireGain.connect(this.masterGain);
+    tireSrc.start();
+
+    // Kerb / gravel rumble
+    this.kerbOsc = ctx.createOscillator();
+    this.kerbOsc.type = 'square';
+    this.kerbOsc.frequency.value = 38;
+
+    const kerbFilter = ctx.createBiquadFilter();
+    kerbFilter.type = 'lowpass';
+    kerbFilter.frequency.value = 140;
+
+    this.kerbGain = ctx.createGain();
+    this.kerbGain.gain.value = 0;
+
+    this.kerbOsc.connect(kerbFilter);
+    kerbFilter.connect(this.kerbGain);
+    this.kerbGain.connect(this.masterGain);
+    this.kerbOsc.start();
+  }
+
+  private async loadEngineSamples(ctx: AudioContext): Promise<void> {
+    this.sampleState = 'loading';
+    try {
+      const [lowRes, highRes] = await Promise.all([
+        fetch(LOW_SAMPLE_URL, { cache: 'no-cache' }),
+        fetch(HIGH_SAMPLE_URL, { cache: 'no-cache' }),
+      ]);
+      if (!lowRes.ok || !highRes.ok) {
+        throw new Error(`HTTP ${lowRes.status}/${highRes.status}`);
+      }
+
+      const [lowBufRaw, highBufRaw] = await Promise.all([
+        lowRes.arrayBuffer(),
+        highRes.arrayBuffer(),
+      ]);
+      const [lowBuffer, highBuffer] = await Promise.all([
+        ctx.decodeAudioData(lowBufRaw),
+        ctx.decodeAudioData(highBufRaw),
+      ]);
+
+      // Abort safely if SoundEngine was destroyed while loading
+      if (
+        !this.ctx ||
+        this.ctx !== ctx ||
+        !this.lowLayerGain ||
+        !this.highLayerGain ||
+        !this.engineGain
+      ) {
+        return;
+      }
+
+      const lowSrc = ctx.createBufferSource();
+      lowSrc.buffer = lowBuffer;
+      lowSrc.loop = true;
+      lowSrc.connect(this.lowLayerGain);
+
+      const highSrc = ctx.createBufferSource();
+      highSrc.buffer = highBuffer;
+      highSrc.loop = true;
+      highSrc.connect(this.highLayerGain);
+
+      lowSrc.start();
+      highSrc.start();
+
+      this.lowSource = lowSrc;
+      this.highSource = highSrc;
+      this.sampleState = 'loaded';
+    } catch {
+      if (!this.ctx || this.ctx !== ctx) return;
+      this.activateFallbackSynth(ctx);
+    }
+  }
+
+  private activateFallbackSynth(ctx: AudioContext): void {
+    if (!this.engineLowpass || this.fallbackOsc1) return;
+    this.sampleState = 'fallback';
+
+    const osc1 = ctx.createOscillator();
+    osc1.type = 'sawtooth';
+    osc1.frequency.value = 80;
+
+    const osc2 = ctx.createOscillator();
+    osc2.type = 'triangle';
+    osc2.frequency.value = 160;
+
+    const g = ctx.createGain();
+    g.gain.value = 0.25;
+
+    osc1.connect(g);
+    osc2.connect(g);
+    g.connect(this.engineLowpass);
+
+    osc1.start();
+    osc2.start();
+    this.fallbackOsc1 = osc1;
+    this.fallbackOsc2 = osc2;
+  }
+
+  public setMuted(muted: boolean): void {
+    this.muted = muted;
+    if (this.masterGain && this.ctx) {
+      this.masterGain.gain.setTargetAtTime(muted ? 0 : MASTER_VOLUME, this.ctx.currentTime, 0.02);
+    }
+  }
+
+  public update(telemetry: AudioTelemetry): void {
+    if (telemetry.muted !== this.muted) {
+      this.setMuted(telemetry.muted);
+    }
+    if (!this.ctx || !this.initialized) return;
+
+    const now = this.ctx.currentTime;
+    const redline = Math.max(2000, telemetry.redlineRpm);
+    const rpm = clamp(telemetry.rpm, 800, redline * 1.06);
+    const rpmNorm = clamp(rpm / redline, 0.12, 1.06);
+    const throttle = clamp(telemetry.throttle, 0, 1);
+
+    if (!this.hasTelemetry) {
+      this.hasTelemetry = true;
+      this.prevGear = telemetry.gear;
+    }
+
+    // Subtle ~45ms PDK shift dip on gear changes
+    if (telemetry.gear !== this.prevGear) {
+      if (telemetry.gear >= 1 && this.prevGear >= 1 && rpm > 2800 && !this.muted && this.engineCutGain) {
+        const cut = this.engineCutGain.gain;
+        cut.cancelScheduledValues(now);
+        cut.setValueAtTime(1.0, now);
+        cut.linearRampToValueAtTime(0.28, now + 0.008);
+        cut.linearRampToValueAtTime(1.0, now + 0.048);
+      }
+      this.prevGear = telemetry.gear;
+    }
+
+    if (this.sampleState === 'loaded') {
+      const lowRate = clamp(rpm / LOW_SAMPLE_BASE_RPM, 0.45, 2.2);
+      const highRate = clamp(rpm / HIGH_SAMPLE_BASE_RPM, 0.50, 1.85);
+
+      this.lowSource?.playbackRate.setTargetAtTime(lowRate, now, 0.015);
+      this.highSource?.playbackRate.setTargetAtTime(highRate, now, 0.015);
+
+      // Equal-power cos/sin crossfade between 3,200 RPM and 5,800 RPM
+      const blend = clamp(
+        (rpm - CROSSFADE_START_RPM) / (CROSSFADE_END_RPM - CROSSFADE_START_RPM),
+        0,
+        1,
+      );
+      const theta = blend * Math.PI * 0.5;
+      this.lowLayerGain?.gain.setTargetAtTime(Math.cos(theta), now, 0.02);
+      this.highLayerGain?.gain.setTargetAtTime(Math.sin(theta), now, 0.02);
+
+      // Throttle load filter (~1200 Hz coasting -> 6500+ Hz WOT) & dynamic volume
+      const cutoffHz = 1150 + throttle * 5400 + rpmNorm * (200 + throttle * 1450);
+      this.engineLowpass?.frequency.setTargetAtTime(cutoffHz, now, 0.025);
+      this.engineGain?.gain.setTargetAtTime(0.28 + throttle * 0.34 + rpmNorm * 0.14, now, 0.025);
+    } else if (this.sampleState === 'fallback') {
+      const crankHz = rpm / 60;
+      this.fallbackOsc1?.frequency.setTargetAtTime(crankHz * 3.0, now, 0.02);
+      this.fallbackOsc2?.frequency.setTargetAtTime(crankHz * 6.02, now, 0.02);
+      const cutoffHz = 1150 + throttle * 4500 + rpmNorm * 1200;
+      this.engineLowpass?.frequency.setTargetAtTime(cutoffHz, now, 0.025);
+      this.engineGain?.gain.setTargetAtTime(0.16 + throttle * 0.20, now, 0.025);
+    }
+
+    const slipMag = Math.max(telemetry.maxLateralSlip, telemetry.maxLongitudinalSlip);
+    const tireLevel =
+      telemetry.speedMs > 3 ? clamp((slipMag - 0.08) * 0.9, 0, 0.42) : 0;
+    this.tireGain?.gain.setTargetAtTime(tireLevel, now, 0.03);
+
+    const rumbleSurface =
+      telemetry.surface === 'kerb' || telemetry.surface === 'gravel' || telemetry.surface === 'grass';
+    const kerbLevel = rumbleSurface && telemetry.speedMs > 2 ? clamp(telemetry.speedMs / 30, 0, 0.32) : 0;
+    this.kerbGain?.gain.setTargetAtTime(kerbLevel, now, 0.02);
+    this.kerbOsc?.frequency.setTargetAtTime(24 + clamp(telemetry.speedMs * 1.1, 0, 48), now, 0.03);
+  }
+
+  public updateCountdown(phase: RacePhase, countdownLights: number): void {
+    if (phase === 'countdown' && countdownLights > this.lastCountdownLights && countdownLights > 0) {
+      this.playBeep(520, 0.11);
+    } else if (this.lastPhase === 'countdown' && phase === 'running') {
+      this.playBeep(880, 0.28);
+    }
+    this.lastCountdownLights = countdownLights;
+    this.lastPhase = phase;
+  }
+
+  private playBeep(freq: number, durationSec: number): void {
+    if (!this.ctx || !this.masterGain || this.muted) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.35, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + durationSec);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + durationSec);
+  }
+
+  public destroy(): void {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', this.onGesture);
+      window.removeEventListener('touchstart', this.onGesture);
+      window.removeEventListener('keydown', this.onGesture);
+    }
+    try {
+      this.lowSource?.stop();
+      this.highSource?.stop();
+      this.fallbackOsc1?.stop();
+      this.fallbackOsc2?.stop();
+    } catch {
+      // Ignore already-stopped nodes
+    }
+    this.lowSource = null;
+    this.highSource = null;
+    this.fallbackOsc1 = null;
+    this.fallbackOsc2 = null;
+    if (this.ctx) {
+      void this.ctx.close();
+      this.ctx = null;
+    }
+    this.initialized = false;
+    this.sampleState = 'idle';
+  }
+}
