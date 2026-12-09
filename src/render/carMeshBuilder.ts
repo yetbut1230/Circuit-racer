@@ -566,9 +566,11 @@ interface FlashTarget {
 
 interface GlbCarRefs {
   glbActive: boolean;
+  glbLoaded: boolean;
   wheelRigs: GlbWheelRig[];
   wheelCoords: WheelCoords[];
   brakeLightMats: THREE.MeshStandardMaterial[];
+  frontLightMats: THREE.MeshStandardMaterial[];
   brakeDiscMats: THREE.MeshStandardMaterial[];
   flashEmissiveMats: THREE.MeshStandardMaterial[];
 }
@@ -668,6 +670,9 @@ function styleGlbSceneAndCollectRefs(
           std.emissiveIntensity = 2.4;
           std.toneMapped = false;
           std.envMapIntensity = 1.0;
+          if (!refs.frontLightMats.includes(std)) {
+            refs.frontLightMats.push(std);
+          }
         } else if (/Emissive_Light_Rear|RAIN_LIGHTS|^B0_|ST_REAR/i.test(combined)) {
           std.emissiveIntensity = 0.85;
           std.toneMapped = false;
@@ -720,13 +725,12 @@ function combinedName(a: string, b: string): string {
 function loadAndIntegrateCarGlb(
   glbChassisGroup: THREE.Group,
   glbWheelsGroup: THREE.Group,
-  fallbackChassisGroup: THREE.Group,
-  fallbackWheelsGroup: THREE.Group,
   exhaustGroup: THREE.Group,
   exhaustFlames: { leftFlame: THREE.Mesh; rightFlame: THREE.Mesh },
   refs: GlbCarRefs,
   flashTargets: FlashTarget[],
   flashSeen: Set<THREE.Material>,
+  onLoaded: () => void,
 ): void {
   if (typeof window === 'undefined') return;
 
@@ -861,12 +865,9 @@ function loadAndIntegrateCarGlb(
         }
 
         refs.wheelRigs = wheelRigs;
-        refs.glbActive = true;
-        glbChassisGroup.visible = true;
-        glbWheelsGroup.visible = wheelRigs.length === 4;
-        fallbackChassisGroup.visible = false;
-        fallbackWheelsGroup.visible = false;
+        refs.glbLoaded = true;
         exhaustGroup.visible = false;
+        onLoaded();
       } catch (err) {
         console.warn('[carMeshBuilder] Failed to integrate GLB car, keeping procedural fallback:', err);
       } finally {
@@ -1347,6 +1348,7 @@ export function buildCarMesh(): CarVisual {
 
   const glbRefs: GlbCarRefs = {
     glbActive: false,
+    glbLoaded: false,
     wheelRigs: [],
     wheelCoords: WHEEL_SPECS.map((spec) => ({
       x: spec.x,
@@ -1354,8 +1356,25 @@ export function buildCarMesh(): CarVisual {
       radius: spec.radius,
     })),
     brakeLightMats: [],
+    frontLightMats: [],
     brakeDiscMats: [],
     flashEmissiveMats: [],
+  };
+
+  let desiredVariant = 'glb-992-gt3r';
+  const applyVisualVariant = (): void => {
+    const useProcedural = desiredVariant === 'procedural-992-weissach' || !glbRefs.glbLoaded;
+    glbRefs.glbActive = !useProcedural;
+    glbChassisGroup.visible = !useProcedural;
+    glbWheelsGroup.visible = !useProcedural && glbRefs.wheelRigs.length === 4;
+    fallbackChassisGroup.visible = useProcedural;
+    fallbackWheelsGroup.visible = useProcedural;
+
+    // Endurance Evo swaps headlamp DRL tint to GTLM endurance amber-gold
+    const isEvo = desiredVariant === 'glb-992-gt3r-evo';
+    for (const mat of glbRefs.frontLightMats) {
+      mat.emissive.setHex(isEvo ? 0xffc83b : 0xdcefff);
+    }
   };
 
   // Pre-allocated contact samples, wheel spin state, and zero-GC scratch transform objects
@@ -1408,17 +1427,20 @@ export function buildCarMesh(): CarVisual {
   loadAndIntegrateCarGlb(
     glbChassisGroup,
     glbWheelsGroup,
-    fallbackChassisGroup,
-    fallbackWheelsGroup,
     exhaustRig.group,
     exhaustRig,
     glbRefs,
     flashTargets,
     flashSeen,
+    applyVisualVariant,
   );
 
   return {
     group,
+    setVisualVariant(variant: string): void {
+      desiredVariant = variant;
+      applyVisualVariant();
+    },
     resetMotion(): void {
       hasPrevState = false;
       prevVx = 0;

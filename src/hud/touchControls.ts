@@ -430,6 +430,19 @@ export class TouchControlsOverlay {
     }
   }
 
+  public setModeVisible(visible: boolean): void {
+    this.root.style.display = visible ? '' : 'none';
+    if (!visible) {
+      this.steerPointerId = null;
+      this.gasPointerId = null;
+      this.brakePointerId = null;
+      this.driftPointerId = null;
+      this.leftBtn.classList.remove('pressed');
+      this.rightBtn.classList.remove('pressed');
+      this.input.clearTouchState();
+    }
+  }
+
   public setActive(visible: boolean): void {
     this.touchDeviceVisible = visible;
     if (!this.editorMode) {

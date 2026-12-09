@@ -50,6 +50,8 @@ export interface HudControllerOptions {
   touchControls?: TouchControlsOverlay;
   onResume?: () => void;
   onRestart?: () => void;
+  onReturnToMenu?: () => void;
+  onOpenGarage?: () => void;
   onLayoutEditorOpenChange?: (open: boolean) => void;
 }
 
@@ -609,6 +611,12 @@ export class HudController {
         onRestart: () => {
           this.options?.onRestart?.();
         },
+        onReturnToMenu: () => {
+          this.options?.onReturnToMenu?.();
+        },
+        onOpenGarage: () => {
+          this.options?.onOpenGarage?.();
+        },
         onOpenLayoutEditor: () => {
           this.settingsModal?.setOpen(false);
           this.layoutEditor?.openEditor();
@@ -679,6 +687,27 @@ export class HudController {
     return this.settingsModal?.isListeningForKey() ?? false;
   }
 
+  public isSettingsOpen(): boolean {
+    return this.settingsModal?.isOpen() ?? false;
+  }
+
+  public setRacingHudVisible(visible: boolean): void {
+    this.root.style.display = visible ? '' : 'none';
+  }
+
+  public openSettings(fromMenu: boolean, frame?: RenderFrameState): void {
+    if (!this.settingsModal) return;
+    this.settingsModal.setContext(fromMenu ? 'menu' : 'paused');
+    if (frame) {
+      this.settingsModal.syncFrame(frame);
+    }
+    this.settingsModal.setOpen(true);
+  }
+
+  public closeSettings(): void {
+    this.settingsModal?.setOpen(false);
+  }
+
   public applyLayout(layout: HudLayoutConfig | null, metrics?: ViewportLayoutMetrics): void {
     this.activeCustomLayout = layout;
     if (!layout) {
@@ -733,6 +762,7 @@ export class HudController {
         if (!paused) {
           this.settingsModal.setOpen(false);
         } else if (!this.layoutEditor?.isOpen()) {
+          this.settingsModal.setContext('paused');
           this.settingsModal.setOpen(true);
         }
       }

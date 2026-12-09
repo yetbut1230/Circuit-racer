@@ -5,6 +5,7 @@ import {
   normalizeAngle,
   rightFromYaw,
   type CameraMode,
+  type GameMode,
   type VehicleState,
 } from '../contracts/index';
 
@@ -13,6 +14,23 @@ const MAX_ORBIT_PITCH = THREE.MathUtils.degToRad(55);
 const DEFAULT_ORBIT_PITCH = THREE.MathUtils.degToRad(15);
 const ORBIT_MAX_SPEED_MS = 25 / 3.6;
 const FIXED_ORBIT_RADIUS_M = 5.45;
+
+const GARAGE_MIN_PITCH = THREE.MathUtils.degToRad(6);
+const GARAGE_MAX_PITCH = THREE.MathUtils.degToRad(52);
+const GARAGE_DEFAULT_PITCH = THREE.MathUtils.degToRad(16);
+const GARAGE_MIN_RADIUS = 3.2;
+const GARAGE_MAX_RADIUS = 8.2;
+const GARAGE_DEFAULT_RADIUS = 5.1;
+const GARAGE_AUTO_ORBIT_DELAY_S = 3.0;
+const GARAGE_AUTO_ORBIT_SPEED = 0.22;
+
+const MENU_ORBIT_RADIUS = 5.65;
+const MENU_ORBIT_PITCH = THREE.MathUtils.degToRad(13);
+const MENU_ORBIT_SPEED = 0.14;
+
+const RESULTS_ORBIT_RADIUS = 5.35;
+const RESULTS_ORBIT_PITCH = THREE.MathUtils.degToRad(14);
+const RESULTS_ORBIT_SPEED = 0.2;
 
 export class CameraRig {
   private readonly currentPos = new THREE.Vector3(0, 3, -6);
@@ -26,6 +44,15 @@ export class CameraRig {
   private chaseHeading = 0;
   private shakeTime = 0;
   private lastMode: CameraMode = 'chase';
+  private lastGameMode: GameMode = 'menu';
+
+  private menuYaw = 0.62;
+  private resultsYaw = 0.55;
+  private garageYaw = 0.72;
+  private garagePitch = GARAGE_DEFAULT_PITCH;
+  private garageRadius = GARAGE_DEFAULT_RADIUS;
+  private garageDragging = false;
+  private garageIdleS = 0;
 
   private orbitActive = false;
   private orbitDragging = false;
@@ -64,6 +91,34 @@ export class CameraRig {
     this.orbitBlend = 0;
   }
 
+  public beginGarageOrbit(): void {
+    this.garageDragging = true;
+    this.garageIdleS = 0;
+  }
+
+  public dragGarageOrbit(deltaX: number, deltaY: number): void {
+    this.garageYaw -= deltaX * 0.0072;
+    this.garagePitch = clamp(this.garagePitch + deltaY * 0.0056, GARAGE_MIN_PITCH, GARAGE_MAX_PITCH);
+    this.garageIdleS = 0;
+  }
+
+  public endGarageOrbit(): void {
+    this.garageDragging = false;
+  }
+
+  public zoomGarage(deltaRadius: number): void {
+    this.garageRadius = clamp(this.garageRadius + deltaRadius, GARAGE_MIN_RADIUS, GARAGE_MAX_RADIUS);
+    this.garageIdleS = 0;
+  }
+
+  public resetGarageView(): void {
+    this.garageYaw = 0.72;
+    this.garagePitch = GARAGE_DEFAULT_PITCH;
+    this.garageRadius = GARAGE_DEFAULT_RADIUS;
+    this.garageDragging = false;
+    this.garageIdleS = 0;
+  }
+
   public reset(vehicle: VehicleState): void {
     const fwd = forwardFromYaw(vehicle.yaw);
     this.currentPos.set(
@@ -89,7 +144,129 @@ export class CameraRig {
     mode: CameraMode,
     dt: number,
     orbitLocked = false,
+    gameMode: GameMode = 'racing',
   ): void {
+    const safeDt = clamp(dt, 1 / 240, 0.05);
+
+    if (gameMode !== this.lastGameMode) {
+      if (gameMode === 'racing') {
+        this.reset(vehicle);
+      } else if (gameMode === 'garage') {
+        this.garageDragging = false;
+        this.garageIdleS = 0;
+      } else if (gameMode === 'results') {
+        this.resultsYaw = 0.55;
+        this.resetOrbit();
+      }
+      this.lastGameMode = gameMode;
+    }
+
+    if (gameMode === 'menu') {
+      this.menuYaw += MENU_ORBIT_SPEED * safeDt;
+      const theta = vehicle.yaw + this.menuYaw;
+      const horiz = MENU_ORBIT_RADIUS * Math.cos(MENU_ORBIT_PITCH);
+      const sideRight = rightFromYaw(theta);
+      // Offset look slightly left so the car frames gracefully to the right of the left-side menu column
+      this.targetPos.set(
+        vehicle.position.x - Math.sin(theta) * horiz - sideRight.x * 0.95,
+        vehicle.position.y + 0.65 + Math.sin(MENU_ORBIT_PITCH) * MENU_ORBIT_RADIUS,
+        vehicle.position.z - Math.cos(theta) * horiz - sideRight.z * 0.95,
+      );
+      this.targetLook.set(
+        vehicle.position.x - sideRight.x * 0.95,
+        vehicle.position.y + 0.62,
+        vehicle.position.z - sideRight.z * 0.95,
+      );
+      if (!this.initialized) {
+        this.currentPos.copy(this.targetPos);
+        this.currentLook.copy(this.targetLook);
+        this.initialized = true;
+      } else {
+        const alpha = 1 - Math.exp(-6.5 * safeDt);
+        this.currentPos.lerp(this.targetPos, alpha);
+        this.currentLook.lerp(this.targetLook, alpha);
+      }
+      camera.position.copy(this.currentPos);
+      camera.lookAt(this.currentLook);
+      if (Math.abs(camera.fov - 48) > 0.05) {
+        camera.fov = 48;
+        camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
+    if (gameMode === 'garage') {
+      if (!this.garageDragging) {
+        this.garageIdleS += safeDt;
+        if (this.garageIdleS >= GARAGE_AUTO_ORBIT_DELAY_S) {
+          const ramp = clamp((this.garageIdleS - GARAGE_AUTO_ORBIT_DELAY_S) / 1.5, 0, 1);
+          this.garageYaw += GARAGE_AUTO_ORBIT_SPEED * ramp * safeDt;
+        }
+      }
+
+      const theta = vehicle.yaw + this.garageYaw;
+      const horiz = this.garageRadius * Math.cos(this.garagePitch);
+      this.targetPos.set(
+        vehicle.position.x - Math.sin(theta) * horiz,
+        Math.max(
+          vehicle.position.y + 0.32,
+          vehicle.position.y + 0.68 + Math.sin(this.garagePitch) * this.garageRadius,
+        ),
+        vehicle.position.z - Math.cos(theta) * horiz,
+      );
+      this.targetLook.set(vehicle.position.x, vehicle.position.y + 0.68, vehicle.position.z);
+
+      const damp = 1 - Math.exp(-(this.garageDragging ? 24.0 : 8.5) * safeDt);
+      if (!this.initialized) {
+        this.currentPos.copy(this.targetPos);
+        this.currentLook.copy(this.targetLook);
+        this.initialized = true;
+      } else {
+        this.currentPos.lerp(this.targetPos, damp);
+        this.currentLook.lerp(this.targetLook, damp);
+      }
+      camera.position.copy(this.currentPos);
+      camera.lookAt(this.currentLook);
+      if (Math.abs(camera.fov - 45) > 0.05) {
+        camera.fov = 45;
+        camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
+    if (gameMode === 'results') {
+      this.resultsYaw += RESULTS_ORBIT_SPEED * safeDt;
+      const theta = vehicle.yaw + this.resultsYaw;
+      const horiz = RESULTS_ORBIT_RADIUS * Math.cos(RESULTS_ORBIT_PITCH);
+      const sideRight = rightFromYaw(theta);
+      this.targetPos.set(
+        vehicle.position.x - Math.sin(theta) * horiz - sideRight.x * 0.75,
+        vehicle.position.y + 0.68 + Math.sin(RESULTS_ORBIT_PITCH) * RESULTS_ORBIT_RADIUS,
+        vehicle.position.z - Math.cos(theta) * horiz - sideRight.z * 0.75,
+      );
+      this.targetLook.set(
+        vehicle.position.x - sideRight.x * 0.75,
+        vehicle.position.y + 0.66,
+        vehicle.position.z - sideRight.z * 0.75,
+      );
+      if (!this.initialized) {
+        this.currentPos.copy(this.targetPos);
+        this.currentLook.copy(this.targetLook);
+        this.initialized = true;
+      } else {
+        const alpha = 1 - Math.exp(-4.5 * safeDt);
+        this.currentPos.lerp(this.targetPos, alpha);
+        this.currentLook.lerp(this.targetLook, alpha);
+      }
+      camera.position.copy(this.currentPos);
+      camera.lookAt(this.currentLook);
+      if (Math.abs(camera.fov - 46) > 0.05) {
+        camera.fov = 46;
+        camera.updateProjectionMatrix();
+      }
+      return;
+    }
+
     if (!this.initialized) {
       this.reset(vehicle);
     }
@@ -98,7 +275,6 @@ export class CameraRig {
       this.lastMode = mode;
     }
 
-    const safeDt = clamp(dt, 1 / 240, 0.05);
     const fwd = forwardFromYaw(vehicle.yaw);
     const right = rightFromYaw(vehicle.yaw);
     const speedRatio = clamp(vehicle.speedMs / 75, 0, 1);

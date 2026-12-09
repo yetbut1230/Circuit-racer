@@ -23,6 +23,7 @@ export interface CarVisual {
     recoveryFlashRemainingS?: number,
   ): readonly WheelContactSample[];
   resetMotion(): void;
+  setVisualVariant?(variant: string): void;
 }
 
 export interface GhostVisual {

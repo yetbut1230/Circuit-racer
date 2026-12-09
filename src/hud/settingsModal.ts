@@ -23,6 +23,8 @@ export interface SettingsModalOptions {
   onAction: (action: TouchAction) => void;
   onResume: () => void;
   onRestart: () => void;
+  onReturnToMenu?: () => void;
+  onOpenGarage?: () => void;
   onOpenLayoutEditor: () => void;
   onResetHudLayout: () => void;
 }
@@ -50,9 +52,14 @@ const ICON_RESTART = createSvg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3
 export class SettingsModal {
   private readonly root: HTMLDivElement;
   private readonly dialog: HTMLDivElement;
+  private readonly kickerEl: HTMLDivElement;
+  private readonly titleEl: HTMLHeadingElement;
+  private readonly sessionBarEl: HTMLDivElement;
   private readonly closeBtn: HTMLButtonElement;
   private readonly resumeBtn: HTMLButtonElement;
   private readonly restartBtn: HTMLButtonElement;
+  private readonly menuBtn: HTMLButtonElement;
+  private readonly garageBtn: HTMLButtonElement;
 
   private readonly chipLine: HTMLButtonElement;
   private readonly chipSky: HTMLButtonElement;
@@ -74,6 +81,7 @@ export class SettingsModal {
   private readonly touchStatusEl: HTMLSpanElement;
 
   private open = false;
+  private lastContext: 'menu' | 'paused' | null = null;
   private listeningAction: RebindableAction | null = null;
   private pendingConflict: PendingConflict | null = null;
 
@@ -145,15 +153,15 @@ export class SettingsModal {
     this.dialog.innerHTML = `
       <div class="hud-modal-header">
         <div class="hud-modal-title-group">
-          <div class="hud-modal-kicker">RACE PAUSED // SYSTEM &amp; CONTROLS</div>
-          <h2 class="hud-modal-title">暫停選單與操作設定</h2>
+          <div class="hud-modal-kicker" data-modal-kicker>RACE PAUSED // SYSTEM &amp; CONTROLS</div>
+          <h2 class="hud-modal-title" data-modal-title>暫停選單與操作設定</h2>
         </div>
         <button type="button" class="hud-modal-close" data-modal-close aria-label="Close Settings">
           <span class="hud-action-icon">${ICON_CLOSE}</span>
         </button>
       </div>
 
-      <div class="hud-modal-session-bar">
+      <div class="hud-modal-session-bar" data-session-bar>
         <button type="button" class="hud-session-btn is-primary" data-resume>
           <span class="hud-btn-icon">${ICON_PLAY}</span>
           <span>繼續比賽 Resume</span>
@@ -161,6 +169,12 @@ export class SettingsModal {
         <button type="button" class="hud-session-btn" data-restart>
           <span class="hud-btn-icon">${ICON_RESTART}</span>
           <span>重新開始 Restart</span>
+        </button>
+        <button type="button" class="hud-session-btn" data-go-garage>
+          <span>車庫 Garage</span>
+        </button>
+        <button type="button" class="hud-session-btn" data-go-menu>
+          <span>主選單 Menu</span>
         </button>
       </div>
 
@@ -217,9 +231,14 @@ export class SettingsModal {
       </div>
     `;
 
+    this.kickerEl = this.dialog.querySelector('[data-modal-kicker]') as HTMLDivElement;
+    this.titleEl = this.dialog.querySelector('[data-modal-title]') as HTMLHeadingElement;
+    this.sessionBarEl = this.dialog.querySelector('[data-session-bar]') as HTMLDivElement;
     this.closeBtn = this.dialog.querySelector('[data-modal-close]') as HTMLButtonElement;
     this.resumeBtn = this.dialog.querySelector('[data-resume]') as HTMLButtonElement;
     this.restartBtn = this.dialog.querySelector('[data-restart]') as HTMLButtonElement;
+    this.garageBtn = this.dialog.querySelector('[data-go-garage]') as HTMLButtonElement;
+    this.menuBtn = this.dialog.querySelector('[data-go-menu]') as HTMLButtonElement;
 
     this.chipLine = this.dialog.querySelector('[data-chip="line"]') as HTMLButtonElement;
     this.chipSky = this.dialog.querySelector('[data-chip="sky"]') as HTMLButtonElement;
@@ -243,6 +262,8 @@ export class SettingsModal {
     this.bindButton(this.closeBtn, () => this.options.onResume());
     this.bindButton(this.resumeBtn, () => this.options.onResume());
     this.bindButton(this.restartBtn, () => this.options.onRestart());
+    this.bindButton(this.garageBtn, () => this.options.onOpenGarage?.());
+    this.bindButton(this.menuBtn, () => this.options.onReturnToMenu?.());
 
     this.bindButton(this.chipLine, () => this.options.onAction('toggleRacingLine'));
     this.bindButton(this.chipSky, () => this.options.onAction('toggleLighting'));
@@ -314,6 +335,17 @@ export class SettingsModal {
 
   public isListeningForKey(): boolean {
     return this.open && this.listeningAction !== null;
+  }
+
+  public setContext(context: 'menu' | 'paused'): void {
+    if (this.lastContext === context) return;
+    this.lastContext = context;
+    const isMenu = context === 'menu';
+    this.sessionBarEl.style.display = isMenu ? 'none' : 'grid';
+    this.kickerEl.textContent = isMenu
+      ? 'SYSTEM // CONTROLS & PREFERENCES'
+      : 'RACE PAUSED // SYSTEM & CONTROLS';
+    this.titleEl.textContent = isMenu ? '系統與操控設定' : '暫停選單與操作設定';
   }
 
   public setOpen(open: boolean): void {

@@ -1,10 +1,10 @@
 import * as THREE from 'three';
-import type { CameraMode, RenderFrameState, TrackQuery } from '../contracts/index';
+import type { CameraMode, GameMode, RenderFrameState, TrackQuery } from '../contracts/index';
 import { isTouchDevice } from '../input/index';
 import { AtmosphereManager } from './atmosphereManager';
 import { CameraRig } from './cameraRig';
 import { buildCarMesh, buildGhostCarMesh } from './carMeshBuilder';
-import { buildEnvironmentMesh } from './environmentBuilder';
+import { buildEnvironmentMesh, disposeEnvironmentMesh } from './environmentBuilder';
 import { PostPipeline } from './postPipeline';
 import { buildRacingLineOverlay } from './racingLineOverlay';
 import { buildTrackMesh } from './trackMeshBuilder';
@@ -24,7 +24,7 @@ export class SceneManager {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly atmosphere: AtmosphereManager;
   private readonly postPipeline: PostPipeline;
-  private readonly groundMesh: THREE.Mesh;
+  private readonly environmentGroup: THREE.Group;
   private readonly trackVisual: TrackVisual;
   private readonly racingLineMesh: THREE.Mesh;
   private readonly carVisual: CarVisual;
@@ -32,8 +32,10 @@ export class SceneManager {
   private readonly vfxSystem: VfxSystem;
   private readonly cameraRig = new CameraRig();
   private readonly activePointerIds = new Set<number>();
+  private readonly garageTouches = new Map<number, { x: number; y: number }>();
   private lastRenderMs = 0;
   private currentCameraMode: CameraMode = 'chase';
+  private currentGameMode: GameMode = 'menu';
   private lastPaused = false;
   private orbitLocked = false;
   private orbitPointerId: number | null = null;
@@ -41,6 +43,7 @@ export class SceneManager {
   private orbitStartY = 0;
   private lastOrbitX = 0;
   private lastOrbitY = 0;
+  private lastPinchDist = 0;
   private orbitDeadzoneCleared = false;
 
   private cancelOrbitDrag(): void {
@@ -48,6 +51,7 @@ export class SceneManager {
       this.orbitPointerId = null;
       this.orbitDeadzoneCleared = false;
       this.cameraRig.endOrbit();
+      this.cameraRig.endGarageOrbit();
     }
   }
 
@@ -85,15 +89,50 @@ export class SceneManager {
 
   private readonly onGlobalPointerUp = (e: PointerEvent): void => {
     this.activePointerIds.delete(e.pointerId);
+    this.garageTouches.delete(e.pointerId);
+    if (this.garageTouches.size < 2) {
+      this.lastPinchDist = 0;
+    }
     if (e.pointerId === this.orbitPointerId) {
       this.cancelOrbitDrag();
     }
   };
 
+  private getGaragePinchDist(): number {
+    const pts = Array.from(this.garageTouches.values());
+    if (pts.length < 2) return 0;
+    return Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+  }
+
   private readonly onOrbitPointerDown = (e: PointerEvent): void => {
     const canvas = this.renderer.domElement;
+    if (e.target !== canvas) return;
+
+    if (this.currentGameMode === 'garage') {
+      if (e.pointerType !== 'mouse') {
+        this.garageTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this.garageTouches.size === 2) {
+          this.cancelOrbitDrag();
+          this.lastPinchDist = this.getGaragePinchDist();
+          return;
+        }
+        if (this.garageTouches.size > 2) return;
+      } else if (e.button !== 0 && e.button !== 2) {
+        return;
+      }
+
+      if (this.orbitPointerId !== null) return;
+      this.orbitPointerId = e.pointerId;
+      this.lastOrbitX = e.clientX;
+      this.lastOrbitY = e.clientY;
+      this.orbitDeadzoneCleared = true;
+      canvas.setPointerCapture?.(e.pointerId);
+      this.cameraRig.beginGarageOrbit();
+      return;
+    }
+
     if (
-      e.target !== canvas ||
+      this.currentGameMode !== 'racing' ||
       this.orbitLocked ||
       this.lastPaused ||
       this.currentCameraMode !== 'chase' ||
@@ -115,8 +154,29 @@ export class SceneManager {
   };
 
   private readonly onOrbitPointerMove = (e: PointerEvent): void => {
+    if (this.currentGameMode === 'garage') {
+      if (e.pointerType !== 'mouse' && this.garageTouches.has(e.pointerId)) {
+        this.garageTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+        if (this.garageTouches.size === 2) {
+          const dist = this.getGaragePinchDist();
+          if (this.lastPinchDist > 0 && dist > 0) {
+            this.cameraRig.zoomGarage(-(dist - this.lastPinchDist) * 0.014);
+          }
+          this.lastPinchDist = dist;
+          return;
+        }
+      }
+      if (e.pointerId !== this.orbitPointerId) return;
+      const dx = e.clientX - this.lastOrbitX;
+      const dy = e.clientY - this.lastOrbitY;
+      this.lastOrbitX = e.clientX;
+      this.lastOrbitY = e.clientY;
+      this.cameraRig.dragGarageOrbit(dx, dy);
+      return;
+    }
+
     if (e.pointerId !== this.orbitPointerId) return;
-    if (this.orbitLocked || this.activePointerIds.size !== 1) {
+    if (this.orbitLocked || this.activePointerIds.size !== 1 || this.currentGameMode !== 'racing') {
       this.cancelOrbitDrag();
       return;
     }
@@ -140,14 +200,23 @@ export class SceneManager {
 
   private readonly onOrbitPointerUp = (e: PointerEvent): void => {
     this.activePointerIds.delete(e.pointerId);
+    this.garageTouches.delete(e.pointerId);
+    if (this.garageTouches.size < 2) {
+      this.lastPinchDist = 0;
+    }
     if (e.pointerId === this.orbitPointerId) {
       this.cancelOrbitDrag();
     }
   };
 
   private readonly onOrbitDblClick = (e: MouseEvent): void => {
+    if (e.target !== this.renderer.domElement) return;
+    if (this.currentGameMode === 'garage') {
+      this.cameraRig.resetGarageView();
+      return;
+    }
     if (
-      e.target !== this.renderer.domElement ||
+      this.currentGameMode !== 'racing' ||
       this.orbitLocked ||
       this.lastPaused ||
       this.currentCameraMode !== 'chase'
@@ -155,6 +224,12 @@ export class SceneManager {
       return;
     }
     this.cameraRig.resetOrbit();
+  };
+
+  private readonly onCanvasWheel = (e: WheelEvent): void => {
+    if (this.currentGameMode !== 'garage') return;
+    e.preventDefault();
+    this.cameraRig.zoomGarage(e.deltaY * 0.0032);
   };
 
   private readonly onCanvasContextMenu = (e: MouseEvent): void => {
@@ -200,22 +275,11 @@ export class SceneManager {
     this.atmosphere = new AtmosphereManager(this.scene, this.renderer);
     this.postPipeline = new PostPipeline(this.renderer, this.scene, this.camera, width, height);
 
-    // Far ground plane so no void is ever visible beyond horizon hills
-    const groundGeo = new THREE.PlaneGeometry(4000, 4000);
-    groundGeo.rotateX(-Math.PI / 2);
-    const groundMat = new THREE.MeshStandardMaterial({
-      color: '#2b4429',
-      roughness: 1.0,
-    });
-    this.groundMesh = new THREE.Mesh(groundGeo, groundMat);
-    this.groundMesh.position.y = -0.05;
-    this.groundMesh.receiveShadow = true;
-    this.scene.add(this.groundMesh);
-
     this.trackVisual = buildTrackMesh(track);
     this.scene.add(this.trackVisual.group);
 
-    this.scene.add(buildEnvironmentMesh(track));
+    this.environmentGroup = buildEnvironmentMesh(track);
+    this.scene.add(this.environmentGroup);
 
     this.racingLineMesh = buildRacingLineOverlay(track);
     this.scene.add(this.racingLineMesh);
@@ -236,6 +300,7 @@ export class SceneManager {
     canvas.addEventListener('pointercancel', this.onOrbitPointerUp);
     canvas.addEventListener('lostpointercapture', this.onOrbitPointerUp);
     canvas.addEventListener('dblclick', this.onOrbitDblClick);
+    canvas.addEventListener('wheel', this.onCanvasWheel, { passive: false });
     canvas.addEventListener('contextmenu', this.onCanvasContextMenu);
 
     window.addEventListener('pointerdown', this.onGlobalPointerDown, { capture: true, passive: true });
@@ -251,14 +316,20 @@ export class SceneManager {
     this.lastRenderMs = now;
 
     this.currentCameraMode = frame.cameraMode;
+    this.currentGameMode = frame.gameMode ?? 'racing';
     this.lastPaused = Boolean(frame.paused);
     this.orbitLocked =
+      this.currentGameMode !== 'racing' ||
       this.lastPaused ||
       this.currentCameraMode !== 'chase' ||
       frame.vehicle.speedMs > ORBIT_LOCK_SPEED_MS ||
       Boolean(frame.drivingInputActive);
 
-    if (this.orbitLocked) {
+    if (this.currentGameMode !== 'garage' && this.garageTouches.size > 0) {
+      this.garageTouches.clear();
+      this.lastPinchDist = 0;
+    }
+    if (this.orbitLocked && this.currentGameMode !== 'garage') {
       this.cancelOrbitDrag();
     }
 
@@ -269,18 +340,35 @@ export class SceneManager {
     this.atmosphere.setShadowQuality(graphicsQuality);
     this.postPipeline.setQuality(graphicsQuality);
 
-    this.racingLineMesh.visible = frame.showRacingLine;
-    this.trackVisual.setCountdownLights(frame.race.countdownLights);
+    this.racingLineMesh.visible = frame.showRacingLine && this.currentGameMode === 'racing';
+    this.trackVisual.setCountdownLights(
+      this.currentGameMode === 'racing' ? frame.race.countdownLights : 0,
+    );
 
     const contacts = this.carVisual.update(frame.vehicle, dt, frame.recoveryFlashRemainingS ?? 0);
     this.vfxSystem.setQuality(graphicsQuality);
     this.vfxSystem.update(contacts, frame.vehicle, dt);
 
-    this.ghostVisual.update(frame.race.ghostSample);
-    this.cameraRig.update(this.camera, frame.vehicle, frame.cameraMode, dt, this.orbitLocked);
+    this.ghostVisual.update(this.currentGameMode === 'racing' ? frame.race.ghostSample : null);
+    this.cameraRig.update(
+      this.camera,
+      frame.vehicle,
+      frame.cameraMode,
+      dt,
+      this.orbitLocked,
+      this.currentGameMode,
+    );
 
     this.atmosphere.updateSunTarget(frame.vehicle.position.x, frame.vehicle.position.z);
     this.postPipeline.render();
+  }
+
+  public setCarVisualVariant(variant: string): void {
+    this.carVisual.setVisualVariant?.(variant);
+  }
+
+  public resetGarageCamera(): void {
+    this.cameraRig.resetGarageView();
   }
 
   public onVehicleRecovered(vehicle: RenderFrameState['vehicle']): void {
@@ -300,6 +388,7 @@ export class SceneManager {
     canvas.removeEventListener('pointercancel', this.onOrbitPointerUp);
     canvas.removeEventListener('lostpointercapture', this.onOrbitPointerUp);
     canvas.removeEventListener('dblclick', this.onOrbitDblClick);
+    canvas.removeEventListener('wheel', this.onCanvasWheel);
     canvas.removeEventListener('contextmenu', this.onCanvasContextMenu);
     window.removeEventListener('pointerdown', this.onGlobalPointerDown, true);
     window.removeEventListener('pointerup', this.onGlobalPointerUp, true);
@@ -308,8 +397,7 @@ export class SceneManager {
     this.vfxSystem.clear();
     this.atmosphere.dispose();
     this.postPipeline.dispose();
-    this.groundMesh.geometry.dispose();
-    (this.groundMesh.material as THREE.Material).dispose();
+    disposeEnvironmentMesh(this.environmentGroup);
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

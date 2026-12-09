@@ -281,6 +281,13 @@ export class SoundEngine {
     if (!this.ctx || !this.initialized) return;
 
     const now = this.ctx.currentTime;
+    if (telemetry.engineSilent) {
+      this.engineGain?.gain.setTargetAtTime(0, now, 0.04);
+      this.driftGain?.gain.setTargetAtTime(0, now, 0.04);
+      this.kerbGain?.gain.setTargetAtTime(0, now, 0.04);
+      return;
+    }
+
     const redline = Math.max(2000, telemetry.redlineRpm);
     const rpm = clamp(telemetry.rpm, 800, redline * 1.06);
     const rpmNorm = clamp(rpm / redline, 0.12, 1.06);
@@ -383,6 +390,48 @@ export class SoundEngine {
     }
     this.lastCountdownLights = countdownLights;
     this.lastPhase = phase;
+  }
+
+  public playCreditTick(isFinal = false): void {
+    if (!this.ctx || !this.masterGain || this.muted || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+
+    if (isFinal) {
+      const osc1 = this.ctx.createOscillator();
+      const gain1 = this.ctx.createGain();
+      osc1.type = 'triangle';
+      osc1.frequency.setValueAtTime(1568, now);
+      gain1.gain.setValueAtTime(0.16, now);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+      osc1.connect(gain1);
+      gain1.connect(this.masterGain);
+      osc1.start(now);
+      osc1.stop(now + 0.145);
+
+      const osc2 = this.ctx.createOscillator();
+      const gain2 = this.ctx.createGain();
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(2093, now);
+      gain2.gain.setValueAtTime(0.09, now);
+      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+      osc2.connect(gain2);
+      gain2.connect(this.masterGain);
+      osc2.start(now);
+      osc2.stop(now + 0.145);
+      return;
+    }
+
+    const osc = this.ctx.createOscillator();
+    const gain = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(1380, now);
+    osc.frequency.exponentialRampToValueAtTime(1620, now + 0.032);
+    gain.gain.setValueAtTime(0.11, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.032);
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+    osc.start(now);
+    osc.stop(now + 0.036);
   }
 
   private playBeep(freq: number, durationSec: number): void {

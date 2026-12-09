@@ -50,7 +50,15 @@ export {
   type SafeAreaInsets,
   type ViewportLayoutMetrics,
 } from './hudLayout';
+export { CreditsBadgeController, type CreditsGainAnimationOptions } from './creditsBadge';
 export { HudLayoutEditor, type HudLayoutEditorOptions } from './layoutEditor';
+export { MenuOverlay, type MenuOverlayOptions } from './menuOverlay';
+export { GarageOverlay, type GarageOverlayOptions } from './garageOverlay';
+export {
+  ResultsOverlay,
+  type RaceResultsSummary,
+  type ResultsOverlayOptions,
+} from './resultsOverlay';
 export { MinimapRenderer } from './minimapRenderer';
 export { SettingsModal, type SettingsModalOptions, type SettingsTab } from './settingsModal';
 export { TouchControlsOverlay } from './touchControls';
