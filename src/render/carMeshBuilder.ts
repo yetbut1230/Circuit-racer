@@ -692,7 +692,8 @@ function styleGlbSceneAndCollectRefs(
     // Strict iPad 60fps shadow policy: only exterior car body shell casts shadow
     const isMainBodyShell =
       /exterior_SUB0|GEO_DOOR_L_EXT_Carpaint|GEO_DOOR_R_EXT_Carpaint/i.test(meshName) ||
-      /LOD_A_(BODY|HOOD|BOOT|DOOR_LEFT|DOOR_RIGHT|FRONTBUMPER|REARBUMPER)_mm_ext/i.test(meshName);
+      /LOD_A_(BODY|HOOD|BOOT|DOOR_LEFT|DOOR_RIGHT|FRONTBUMPER|REARBUMPER)_mm_ext/i.test(meshName) ||
+      /^(Body|Door-left|Door-right|spoiler)_(Body|Darker[_ ]Parts|Carbon|Silver)_0$/i.test(meshName);
     mesh.castShadow = isMainBodyShell;
     mesh.receiveShadow = isMainBodyShell;
 
@@ -754,29 +755,32 @@ function styleGlbSceneAndCollectRefs(
           std.emissiveMap.needsUpdate = true;
         }
 
-        if (/Carpaint|svj_ext/i.test(combined)) {
+        if (/Carpaint|svj_ext|^Body$|^Darker[_ ]Parts$|^Silver$/i.test(combined)) {
           std.envMapIntensity = 1.45;
-        } else if (/Windows|Windshield|INT_Glass|Glass_Emissive|car_windows/i.test(combined)) {
+        } else if (/Windows|Windshield|INT_Glass|Glass_Emissive|car_windows|^Glass$|^Headlight_glass$|^Tail-light-glass/i.test(combined)) {
           std.envMapIntensity = 1.55;
-        } else if (/EXT_RIM|GEO_RIM|svj_wheel/i.test(combined)) {
+        } else if (/EXT_RIM|GEO_RIM|svj_wheel|^Rims$/i.test(combined)) {
           std.envMapIntensity = 1.35;
-        } else if (/TIRE|Tyre|tyre_tread/i.test(combined)) {
+        } else if (/TIRE|Tyre|tyre_tread|^Tire$/i.test(combined)) {
           std.envMapIntensity = 0.35;
-        } else if (/Emissive_Light_Front|AUX_LIGHT|^L0_|^L1_|ST_FRONT/i.test(combined)) {
-          std.emissiveIntensity = 2.4;
+        } else if (/Emissive_Light_Front|AUX_LIGHT|^L0_|^L1_|ST_FRONT|Headlights-light|Headlights-Lights/i.test(combined)) {
+          std.emissiveIntensity = /Headlights-/i.test(combined) ? 2.0 : 2.4;
           std.toneMapped = false;
           std.envMapIntensity = 1.0;
           if (!refs.frontLightMats.includes(std)) {
             refs.frontLightMats.push(std);
           }
-        } else if (/Emissive_Light_Rear|RAIN_LIGHTS|^B0_|ST_REAR/i.test(combined)) {
+        } else if (/Emissive_Light_Rear|RAIN_LIGHTS|^B0_|ST_REAR|Brake-lights|Tail-light-LIGHT/i.test(combined)) {
+          if (/Brake-lights|Tail-light-LIGHT/i.test(combined) && std.emissive && std.emissive.getHex() === 0) {
+            std.emissive.setHex(0xff1420);
+          }
           std.emissiveIntensity = 0.85;
           std.toneMapped = false;
           std.envMapIntensity = 1.0;
           if (!refs.brakeLightMats.includes(std)) {
             refs.brakeLightMats.push(std);
           }
-        } else if (/DISC|EXT_Disc|car_rotor/i.test(combined)) {
+        } else if (/DISC|EXT_Disc|car_rotor|Brake_rotor/i.test(combined)) {
           std.emissive = new THREE.Color(0xff4210);
           std.emissiveIntensity = 0;
           std.envMapIntensity = 1.05;
@@ -785,7 +789,9 @@ function styleGlbSceneAndCollectRefs(
           }
         } else if (/CALIPER|EXALTS|EXALST|svj_misc/i.test(combined)) {
           std.envMapIntensity = 1.15;
-        } else if (/COCKPIT|Steer|BELT|NET|WIPER|INT_|svj_cab|car_chassis/i.test(combined)) {
+        } else if (/Carbon/i.test(combined)) {
+          std.envMapIntensity = 1.25;
+        } else if (/COCKPIT|Steer|BELT|NET|WIPER|INT_|svj_cab|car_chassis|Interior/i.test(combined)) {
           std.envMapIntensity = 0.5;
         } else {
           std.envMapIntensity = 0.95;
@@ -915,6 +921,129 @@ function extractSvjWheelRigs(
   return wheelRigs;
 }
 
+function extractChironWheelRigs(
+  modelRoot: THREE.Object3D,
+  calibrationRoot: THREE.Object3D,
+  wheelAnchor: THREE.Group,
+  refs: GlbCarRefs,
+): GlbWheelRig[] {
+  const wheelNames = ['Wheel-FL', 'Wheel-FR', 'Wheel-BL', 'Wheel-BR'] as const;
+  const wheelBox = new THREE.Box3();
+  const wheelCenter = new THREE.Vector3();
+  const wheelSize = new THREE.Vector3();
+
+  // Classify 4 wheels by calibrated position into [FL (x>=0,z>=0), FR (x<0,z>=0), RL (x>=0,z<0), RR (x<0,z<0)]
+  const slotted: Array<{ node: THREE.Object3D; center: THREE.Vector3; size: THREE.Vector3 } | null> = [
+    null,
+    null,
+    null,
+    null,
+  ];
+  for (const name of wheelNames) {
+    const node = modelRoot.getObjectByName(name);
+    if (!node) continue;
+    wheelBox.setFromObject(node);
+    wheelBox.getCenter(wheelCenter);
+    wheelBox.getSize(wheelSize);
+    const isFront = wheelCenter.z >= 0;
+    const isLeft = wheelCenter.x >= 0;
+    const slotIdx = (isFront ? 0 : 2) + (isLeft ? 0 : 1);
+    if (!slotted[slotIdx]) {
+      slotted[slotIdx] = { node, center: wheelCenter.clone(), size: wheelSize.clone() };
+    }
+  }
+
+  if (slotted.some((s) => s === null)) return [];
+
+  // Collect 4 brake/caliper groups and match each to nearest wheel in XZ
+  const brakeGroups: THREE.Object3D[] = [];
+  const seenBrake = new Set<THREE.Object3D>();
+  modelRoot.traverse((obj) => {
+    if (obj === modelRoot) return;
+    if (!/^Brake_rotor_/i.test(obj.name || '')) return;
+    let p = obj.parent;
+    while (p && p !== modelRoot) {
+      if (seenBrake.has(p)) return;
+      p = p.parent;
+    }
+    seenBrake.add(obj);
+    brakeGroups.push(obj);
+  });
+
+  const matchedBrakeBySlot: Array<THREE.Object3D | null> = [null, null, null, null];
+  const tmpCenter = new THREE.Vector3();
+  for (const bg of brakeGroups) {
+    wheelBox.setFromObject(bg);
+    wheelBox.getCenter(tmpCenter);
+    let bestSlot = -1;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < 4; i++) {
+      if (matchedBrakeBySlot[i]) continue;
+      const wc = slotted[i]!.center;
+      const dx = tmpCenter.x - wc.x;
+      const dz = tmpCenter.z - wc.z;
+      const distSq = dx * dx + dz * dz;
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq;
+        bestSlot = i;
+      }
+    }
+    if (bestSlot >= 0) {
+      matchedBrakeBySlot[bestSlot] = bg;
+    }
+  }
+
+  const wheelRigs: GlbWheelRig[] = [];
+  for (let i = 0; i < 4; i++) {
+    const item = slotted[i]!;
+    const steerPivot = new THREE.Group();
+    steerPivot.name = `chiron-wheel-steer-${i}`;
+    steerPivot.position.copy(item.center);
+    wheelAnchor.add(steerPivot);
+
+    const spinPivot = new THREE.Group();
+    spinPivot.name = `chiron-wheel-spin-${i}`;
+    steerPivot.add(spinPivot);
+
+    wheelAnchor.updateMatrixWorld(true);
+    calibrationRoot.updateMatrixWorld(true);
+
+    spinPivot.attach(item.node);
+
+    const brakeGroup = matchedBrakeBySlot[i];
+    if (brakeGroup) {
+      const children = [...brakeGroup.children];
+      if (children.length > 0) {
+        for (const child of children) {
+          const mesh = child as THREE.Mesh;
+          const matName =
+            !Array.isArray(mesh.material) && mesh.material ? mesh.material.name || '' : '';
+          if (/Caliper/i.test(child.name || '') || /Caliper/i.test(matName)) {
+            steerPivot.attach(child);
+          } else {
+            spinPivot.attach(child);
+          }
+        }
+      } else {
+        steerPivot.attach(brakeGroup);
+      }
+    }
+
+    wheelRigs.push({
+      steerPivot,
+      spinPivot,
+      steerable: i < 2,
+    });
+    refs.wheelCoords[i] = {
+      x: item.center.x,
+      z: item.center.z,
+      radius: clamp(item.size.y * 0.5, 0.24, 0.45),
+    };
+  }
+
+  return wheelRigs;
+}
+
 function loadAndIntegrateCarGlb(
   spec: CarVisualModelSpec,
   loadToken: number,
@@ -977,13 +1106,17 @@ function loadAndIntegrateCarGlb(
           initialBox.getSize(initialSize);
         }
 
-        // Ensure front faces +Z by checking front/rear wheels or front/rear bumpers
+        // Ensure front faces +Z by checking front/rear wheels or front/rear bumpers/lights
         const wfCheck =
           modelRoot.getObjectByName(GLB_WHEEL_NODES[0]) ??
-          modelRoot.getObjectByName('LOD_A_FRONTBUMPER_mm_ext');
+          modelRoot.getObjectByName('LOD_A_FRONTBUMPER_mm_ext') ??
+          modelRoot.getObjectByName('Headlight') ??
+          modelRoot.getObjectByName('Wheel-FL');
         const wrCheck =
           modelRoot.getObjectByName(GLB_WHEEL_NODES[2]) ??
-          modelRoot.getObjectByName('LOD_A_REARBUMPER_mm_ext');
+          modelRoot.getObjectByName('LOD_A_REARBUMPER_mm_ext') ??
+          modelRoot.getObjectByName('Tail-light') ??
+          modelRoot.getObjectByName('Wheel-BL');
         if (wfCheck && wrCheck) {
           const wfBox = new THREE.Box3().setFromObject(wfCheck);
           const wrBox = new THREE.Box3().setFromObject(wrCheck);
@@ -1066,11 +1199,15 @@ function loadAndIntegrateCarGlb(
         if (wheelRigs.length === 0) {
           wheelRigs = extractSvjWheelRigs(modelRoot, calibrationRoot, wheelAnchor, refs);
         }
+        if (wheelRigs.length === 0) {
+          wheelRigs = extractChironWheelRigs(modelRoot, calibrationRoot, wheelAnchor, refs);
+        }
 
-        // Calibrate exhaust backfire flame placement from GEO_EXALST (Porsche) or LOD_A_EXHAUST_mm_ext (SVJ)
+        // Calibrate exhaust backfire flame placement across Porsche / SVJ / Chiron
         const exhaustNode =
           modelRoot.getObjectByName('GEO_EXALST') ??
-          modelRoot.getObjectByName('LOD_A_EXHAUST_mm_ext');
+          modelRoot.getObjectByName('LOD_A_EXHAUST_mm_ext') ??
+          modelRoot.getObjectByName('Plastic-parts_exhaust_0');
         if (exhaustNode) {
           const exBox = new THREE.Box3().setFromObject(exhaustNode);
           const exCenter = new THREE.Vector3();
@@ -1078,8 +1215,16 @@ function loadAndIntegrateCarGlb(
           exBox.getCenter(exCenter);
           exBox.getSize(exSize);
           const tipZ = exBox.min.z - 0.02;
-          const tipY = exBox.min.y + Math.min(0.14, exSize.y * 0.35);
-          const pipeSpread = exhaustNode.name === 'LOD_A_EXHAUST_mm_ext' ? 0.14 : 0.11;
+          const tipY =
+            exhaustNode.name === 'Plastic-parts_exhaust_0'
+              ? exBox.min.y + 0.08
+              : exBox.min.y + Math.min(0.14, exSize.y * 0.35);
+          const pipeSpread =
+            exhaustNode.name === 'Plastic-parts_exhaust_0'
+              ? 0.16
+              : exhaustNode.name === 'LOD_A_EXHAUST_mm_ext'
+                ? 0.14
+                : 0.11;
           exhaustFlames.leftFlame.position.set(exCenter.x + pipeSpread, tipY, tipZ);
           exhaustFlames.rightFlame.position.set(exCenter.x - pipeSpread, tipY, tipZ);
         }

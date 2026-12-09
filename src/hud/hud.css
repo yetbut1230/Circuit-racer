@@ -2601,9 +2601,9 @@
 .garage-car-rail {
   pointer-events: auto;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
-  max-width: 720px;
+  max-width: 900px;
 }
 
 .garage-car-tab {
@@ -2761,7 +2761,7 @@
   }
 
   .garage-car-rail {
-    max-width: 620px;
+    max-width: 720px;
   }
 }
 
@@ -2782,6 +2782,7 @@
 
   .garage-car-rail {
     max-width: 100%;
+    grid-template-columns: 1fr;
   }
 }
 
