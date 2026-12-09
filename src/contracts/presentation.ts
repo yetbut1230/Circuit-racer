@@ -30,6 +30,22 @@ export interface RenderFrameState {
   recoveryNoticeActive?: boolean;
 }
 
+export interface VehicleAudioProfile {
+  readonly id: string;
+  readonly lowSampleUrl: string;
+  readonly highSampleUrl: string;
+  readonly fallbackLowSampleUrl: string;
+  readonly fallbackHighSampleUrl: string;
+  readonly lowBaseRpm: number;
+  readonly highBaseRpm: number;
+  readonly crossfadeStartRpm: number;
+  readonly crossfadeEndRpm: number;
+  readonly pitchScale: number;
+  readonly lowpassBoostHz: number;
+  readonly resonanceFilterHz?: number;
+  readonly resonanceGainDb?: number;
+}
+
 export interface AudioTelemetry {
   rpm: number;
   redlineRpm: number;

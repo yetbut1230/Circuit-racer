@@ -1,13 +1,34 @@
-import { clamp, type AudioTelemetry, type RacePhase } from '../contracts/index';
+import {
+  clamp,
+  type AudioTelemetry,
+  type RacePhase,
+  type VehicleAudioProfile,
+} from '../contracts/index';
 
-const LOW_SAMPLE_URL = '/audio/gt3rs_low.wav';
-const HIGH_SAMPLE_URL = '/audio/gt3rs_high.wav';
 const DRIFT_SAMPLE_URL = '/audio/drift_screech.wav';
-const LOW_SAMPLE_BASE_RPM = 2320;
-const HIGH_SAMPLE_BASE_RPM = 5360;
-const CROSSFADE_START_RPM = 3200;
-const CROSSFADE_END_RPM = 5800;
 const MASTER_VOLUME = 0.42;
+
+const DEFAULT_AUDIO_PROFILE: VehicleAudioProfile = {
+  id: 'gt3r-flat6',
+  lowSampleUrl: '/audio/gt3rs_low.wav',
+  highSampleUrl: '/audio/gt3rs_high.wav',
+  fallbackLowSampleUrl: '/audio/gt3rs_low.wav',
+  fallbackHighSampleUrl: '/audio/gt3rs_high.wav',
+  lowBaseRpm: 2320,
+  highBaseRpm: 5360,
+  crossfadeStartRpm: 3200,
+  crossfadeEndRpm: 5800,
+  pitchScale: 1.0,
+  lowpassBoostHz: 0,
+  resonanceFilterHz: 900,
+  resonanceGainDb: 0,
+};
+
+interface CachedEngineBuffers {
+  low: AudioBuffer;
+  high: AudioBuffer;
+  usedFallback: boolean;
+}
 
 type SampleLoadState = 'idle' | 'loading' | 'loaded' | 'fallback';
 
@@ -21,8 +42,14 @@ export class SoundEngine {
   private lowLayerGain: GainNode | null = null;
   private highLayerGain: GainNode | null = null;
   private engineLowpass: BiquadFilterNode | null = null;
+  private engineResonance: BiquadFilterNode | null = null;
   private engineCutGain: GainNode | null = null;
   private engineGain: GainNode | null = null;
+
+  private activeProfile: VehicleAudioProfile = DEFAULT_AUDIO_PROFILE;
+  private activeEngineUsedFallback = false;
+  private readonly engineBufferCache = new Map<string, CachedEngineBuffers>();
+  private engineLoadToken = 0;
 
   // Minimal fallback oscillators (only activated if WAV fetch/decode fails)
   private fallbackOsc1: OscillatorNode | null = null;
@@ -73,7 +100,7 @@ export class SoundEngine {
     }
 
     if (this.sampleState === 'idle') {
-      void this.loadEngineSamples(this.ctx);
+      void this.loadEngineSamples(this.ctx, this.activeProfile);
     }
     if (this.driftSampleState === 'idle') {
       void this.loadDriftSample(this.ctx);
@@ -99,6 +126,12 @@ export class SoundEngine {
     this.engineLowpass.frequency.value = 1400;
     this.engineLowpass.Q.value = 0.85;
 
+    this.engineResonance = ctx.createBiquadFilter();
+    this.engineResonance.type = 'peaking';
+    this.engineResonance.frequency.value = this.activeProfile.resonanceFilterHz ?? 900;
+    this.engineResonance.Q.value = 2.2;
+    this.engineResonance.gain.value = 0;
+
     this.engineCutGain = ctx.createGain();
     this.engineCutGain.gain.value = 1.0;
 
@@ -107,7 +140,8 @@ export class SoundEngine {
 
     this.lowLayerGain.connect(this.engineLowpass);
     this.highLayerGain.connect(this.engineLowpass);
-    this.engineLowpass.connect(this.engineCutGain);
+    this.engineLowpass.connect(this.engineResonance);
+    this.engineResonance.connect(this.engineCutGain);
     this.engineCutGain.connect(this.engineGain);
     this.engineGain.connect(this.masterGain);
 
@@ -134,28 +168,59 @@ export class SoundEngine {
     this.kerbOsc.start();
   }
 
-  private async loadEngineSamples(ctx: AudioContext): Promise<void> {
+  private async fetchAndDecodePair(
+    ctx: AudioContext,
+    lowUrl: string,
+    highUrl: string,
+  ): Promise<{ low: AudioBuffer; high: AudioBuffer }> {
+    const [lowRes, highRes] = await Promise.all([
+      fetch(lowUrl, { cache: 'no-cache' }),
+      fetch(highUrl, { cache: 'no-cache' }),
+    ]);
+    if (!lowRes.ok || !highRes.ok) {
+      throw new Error(`HTTP ${lowRes.status}/${highRes.status}`);
+    }
+    const [lowBufRaw, highBufRaw] = await Promise.all([
+      lowRes.arrayBuffer(),
+      highRes.arrayBuffer(),
+    ]);
+    const [low, high] = await Promise.all([
+      ctx.decodeAudioData(lowBufRaw),
+      ctx.decodeAudioData(highBufRaw),
+    ]);
+    return { low, high };
+  }
+
+  private async loadEngineSamples(ctx: AudioContext, profile: VehicleAudioProfile): Promise<void> {
+    const token = ++this.engineLoadToken;
     this.sampleState = 'loading';
     try {
-      const [lowRes, highRes] = await Promise.all([
-        fetch(LOW_SAMPLE_URL, { cache: 'no-cache' }),
-        fetch(HIGH_SAMPLE_URL, { cache: 'no-cache' }),
-      ]);
-      if (!lowRes.ok || !highRes.ok) {
-        throw new Error(`HTTP ${lowRes.status}/${highRes.status}`);
+      let cached = this.engineBufferCache.get(profile.id);
+      if (!cached) {
+        let usedFallback = false;
+        let pair: { low: AudioBuffer; high: AudioBuffer };
+        try {
+          pair = await this.fetchAndDecodePair(ctx, profile.lowSampleUrl, profile.highSampleUrl);
+        } catch {
+          if (
+            profile.fallbackLowSampleUrl === profile.lowSampleUrl &&
+            profile.fallbackHighSampleUrl === profile.highSampleUrl
+          ) {
+            throw new Error('Primary audio decode failed');
+          }
+          pair = await this.fetchAndDecodePair(
+            ctx,
+            profile.fallbackLowSampleUrl,
+            profile.fallbackHighSampleUrl,
+          );
+          usedFallback = true;
+        }
+        cached = { low: pair.low, high: pair.high, usedFallback };
+        this.engineBufferCache.set(profile.id, cached);
       }
 
-      const [lowBufRaw, highBufRaw] = await Promise.all([
-        lowRes.arrayBuffer(),
-        highRes.arrayBuffer(),
-      ]);
-      const [lowBuffer, highBuffer] = await Promise.all([
-        ctx.decodeAudioData(lowBufRaw),
-        ctx.decodeAudioData(highBufRaw),
-      ]);
-
-      // Abort safely if SoundEngine was destroyed while loading
       if (
+        token !== this.engineLoadToken ||
         !this.ctx ||
         this.ctx !== ctx ||
         !this.lowLayerGain ||
@@ -165,13 +230,34 @@ export class SoundEngine {
         return;
       }
 
+      try {
+        this.lowSource?.stop();
+        this.highSource?.stop();
+      } catch {
+        // Ignore already-stopped nodes
+      }
+      this.lowSource?.disconnect();
+      this.highSource?.disconnect();
+      if (this.fallbackOsc1 || this.fallbackOsc2) {
+        try {
+          this.fallbackOsc1?.stop();
+          this.fallbackOsc2?.stop();
+        } catch {
+          // Ignore already-stopped nodes
+        }
+        this.fallbackOsc1?.disconnect();
+        this.fallbackOsc2?.disconnect();
+        this.fallbackOsc1 = null;
+        this.fallbackOsc2 = null;
+      }
+
       const lowSrc = ctx.createBufferSource();
-      lowSrc.buffer = lowBuffer;
+      lowSrc.buffer = cached.low;
       lowSrc.loop = true;
       lowSrc.connect(this.lowLayerGain);
 
       const highSrc = ctx.createBufferSource();
-      highSrc.buffer = highBuffer;
+      highSrc.buffer = cached.high;
       highSrc.loop = true;
       highSrc.connect(this.highLayerGain);
 
@@ -180,9 +266,10 @@ export class SoundEngine {
 
       this.lowSource = lowSrc;
       this.highSource = highSrc;
+      this.activeEngineUsedFallback = cached.usedFallback;
       this.sampleState = 'loaded';
     } catch {
-      if (!this.ctx || this.ctx !== ctx) return;
+      if (token !== this.engineLoadToken || !this.ctx || this.ctx !== ctx) return;
       this.activateFallbackSynth(ctx);
     }
   }
@@ -267,6 +354,14 @@ export class SoundEngine {
     this.fallbackTireSource = src;
   }
 
+  public setAudioProfile(profile: VehicleAudioProfile): void {
+    if (profile.id === this.activeProfile.id) return;
+    this.activeProfile = profile;
+    if (this.ctx && this.initialized) {
+      void this.loadEngineSamples(this.ctx, profile);
+    }
+  }
+
   public setMuted(muted: boolean): void {
     this.muted = muted;
     if (this.masterGain && this.ctx) {
@@ -310,33 +405,41 @@ export class SoundEngine {
       this.prevGear = telemetry.gear;
     }
 
+    const profile = this.activeProfile;
+    const usingFallbackShape = this.activeEngineUsedFallback;
+    const pitchScale = usingFallbackShape ? profile.pitchScale : 1.0;
+    const lowpassBoost = usingFallbackShape ? profile.lowpassBoostHz : 0;
+    const resGain = usingFallbackShape ? (profile.resonanceGainDb ?? 0) : 0;
+    const resFreq = profile.resonanceFilterHz ?? 900;
+
     if (this.sampleState === 'loaded') {
-      const lowRate = clamp(rpm / LOW_SAMPLE_BASE_RPM, 0.45, 2.2);
-      const highRate = clamp(rpm / HIGH_SAMPLE_BASE_RPM, 0.50, 1.85);
+      const lowRate = clamp((rpm / profile.lowBaseRpm) * pitchScale, 0.45, 3.0);
+      const highRate = clamp((rpm / profile.highBaseRpm) * pitchScale, 0.40, 2.05);
 
       this.lowSource?.playbackRate.setTargetAtTime(lowRate, now, 0.015);
       this.highSource?.playbackRate.setTargetAtTime(highRate, now, 0.015);
 
-      // Equal-power cos/sin crossfade between 3,200 RPM and 5,800 RPM
-      const blend = clamp(
-        (rpm - CROSSFADE_START_RPM) / (CROSSFADE_END_RPM - CROSSFADE_START_RPM),
-        0,
-        1,
-      );
+      // Equal-power cos/sin crossfade across active vehicle RPM band
+      const span = Math.max(100, profile.crossfadeEndRpm - profile.crossfadeStartRpm);
+      const blend = clamp((rpm - profile.crossfadeStartRpm) / span, 0, 1);
       const theta = blend * Math.PI * 0.5;
       this.lowLayerGain?.gain.setTargetAtTime(Math.cos(theta), now, 0.02);
       this.highLayerGain?.gain.setTargetAtTime(Math.sin(theta), now, 0.02);
 
-      // Throttle load filter (~1200 Hz coasting -> 6500+ Hz WOT) & dynamic volume
-      const cutoffHz = 1150 + throttle * 5400 + rpmNorm * (200 + throttle * 1450);
+      // Throttle load filter & optional V12 formant resonance
+      const cutoffHz = 1150 + lowpassBoost + throttle * 5400 + rpmNorm * (200 + throttle * 1450);
       this.engineLowpass?.frequency.setTargetAtTime(cutoffHz, now, 0.025);
+      this.engineResonance?.frequency.setTargetAtTime(resFreq + rpmNorm * 320, now, 0.03);
+      this.engineResonance?.gain.setTargetAtTime(resGain, now, 0.03);
       this.engineGain?.gain.setTargetAtTime(0.28 + throttle * 0.34 + rpmNorm * 0.14, now, 0.025);
     } else if (this.sampleState === 'fallback') {
-      const crankHz = rpm / 60;
+      const crankHz = (rpm / 60) * pitchScale;
       this.fallbackOsc1?.frequency.setTargetAtTime(crankHz * 3.0, now, 0.02);
       this.fallbackOsc2?.frequency.setTargetAtTime(crankHz * 6.02, now, 0.02);
-      const cutoffHz = 1150 + throttle * 4500 + rpmNorm * 1200;
+      const cutoffHz = 1150 + lowpassBoost + throttle * 4500 + rpmNorm * 1200;
       this.engineLowpass?.frequency.setTargetAtTime(cutoffHz, now, 0.025);
+      this.engineResonance?.frequency.setTargetAtTime(resFreq + rpmNorm * 320, now, 0.03);
+      this.engineResonance?.gain.setTargetAtTime(resGain, now, 0.03);
       this.engineGain?.gain.setTargetAtTime(0.16 + throttle * 0.20, now, 0.025);
     }
 
@@ -471,6 +574,7 @@ export class SoundEngine {
     this.fallbackTireSource = null;
     this.fallbackOsc1 = null;
     this.fallbackOsc2 = null;
+    this.engineBufferCache.clear();
     if (this.ctx) {
       void this.ctx.close();
       this.ctx = null;

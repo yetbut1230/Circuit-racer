@@ -18,6 +18,7 @@ export class MenuOverlay {
   private readonly root: HTMLDivElement;
   private readonly creditsValueEl: HTMLSpanElement;
   private readonly activeCarNameEl: HTMLSpanElement;
+  private readonly activeCarLayoutEl: HTMLSpanElement;
   private readonly activeCarSpecEl: HTMLSpanElement;
   private readonly cleanup: Array<() => void> = [];
 
@@ -46,9 +47,12 @@ export class MenuOverlay {
         </div>
 
         <div class="menu-active-car">
-          <span class="menu-active-label">ACTIVE CHASSIS</span>
-          <span class="menu-active-name" data-menu-car-name>911 GT3 R #91</span>
-          <span class="menu-active-spec" data-menu-car-spec>565 PS · 1,250 KG · 296 KM/H</span>
+          <div class="menu-active-top">
+            <span class="menu-active-label">ACTIVE CHASSIS</span>
+            <span class="menu-active-layout" data-menu-car-layout>GT3 R · RWD</span>
+          </div>
+          <span class="menu-active-name" data-menu-car-name>Porsche 992 GT3 R</span>
+          <span class="menu-active-spec" data-menu-car-spec>565 PS · 1,180 KG · 296 KM/H</span>
         </div>
 
         <nav class="menu-actions" aria-label="Main Menu">
@@ -63,8 +67,8 @@ export class MenuOverlay {
           <button type="button" class="menu-btn" data-menu-garage>
             <span class="menu-btn-icon">${ICON_GARAGE}</span>
             <span class="menu-btn-text">
-              <span class="menu-btn-zh">赛车车库</span>
-              <span class="menu-btn-en">3D GARAGE</span>
+              <span class="menu-btn-zh">切换车辆 / 车库</span>
+              <span class="menu-btn-en">GARAGE &amp; ROSTER</span>
             </span>
           </button>
 
@@ -86,6 +90,7 @@ export class MenuOverlay {
 
     this.creditsValueEl = this.root.querySelector('[data-menu-cr]') as HTMLSpanElement;
     this.activeCarNameEl = this.root.querySelector('[data-menu-car-name]') as HTMLSpanElement;
+    this.activeCarLayoutEl = this.root.querySelector('[data-menu-car-layout]') as HTMLSpanElement;
     this.activeCarSpecEl = this.root.querySelector('[data-menu-car-spec]') as HTMLSpanElement;
 
     const bind = (selector: string, fn: () => void) => {
@@ -112,6 +117,7 @@ export class MenuOverlay {
   public sync(credits: number, activeCar: CarCatalogEntry): void {
     this.creditsValueEl.textContent = formatCredits(credits);
     this.activeCarNameEl.textContent = activeCar.name;
+    this.activeCarLayoutEl.textContent = activeCar.layoutBadge;
     this.activeCarSpecEl.textContent = `${activeCar.stats.powerPs} PS · ${activeCar.stats.weightKg.toLocaleString('en-US')} KG · ${activeCar.stats.topSpeedKmh} KM/H`;
   }
 

@@ -213,7 +213,8 @@ export class GameApp {
     this.vehicle = createVehicleSimulator(initialCar.physicsOverrides);
 
     this.scene = new SceneManager(container, this.track);
-    this.scene.setCarVisualVariant(initialCar.visualVariant);
+    this.scene.setVehicleModel(initialCar.model);
+    this.sound.setAudioProfile(initialCar.audioProfile);
     this.touchControls = new TouchControlsOverlay(container, this.input);
     this.hud = new HudController(
       container,
@@ -276,8 +277,13 @@ export class GameApp {
       },
       onPreviewCar: (car: CarCatalogEntry) => {
         this.previewCarId = car.id;
-        this.scene.setCarVisualVariant(car.visualVariant);
-        this.syncOverlays();
+        if (this.creditsStore.isCarOwned(car.id)) {
+          this.creditsStore.selectCar(car.id);
+          this.equipCar(car.id);
+        } else {
+          this.scene.setVehicleModel(car.model);
+          this.syncOverlays();
+        }
       },
       onEquipCar: (carId: string) => {
         if (this.creditsStore.selectCar(carId)) {
@@ -390,7 +396,8 @@ export class GameApp {
     this.vehicle = createVehicleSimulator(car.physicsOverrides);
     const { position, yaw } = this.track.definition.spawnPose;
     this.vehicle.reset(position, yaw);
-    this.scene.setCarVisualVariant(car.visualVariant);
+    this.scene.setVehicleModel(car.model);
+    this.sound.setAudioProfile(car.audioProfile);
     this.previewCarId = car.id;
     this.syncOverlays();
   }
@@ -399,7 +406,8 @@ export class GameApp {
     const active = getCarById(this.creditsStore.getSelectedCarId());
     this.previewCarId = active.id;
     this.resetToGrid();
-    this.scene.setCarVisualVariant(active.visualVariant);
+    this.scene.setVehicleModel(active.model);
+    this.sound.setAudioProfile(active.audioProfile);
     this.scene.resetGarageCamera();
     this.setMode('garage');
   }
@@ -407,7 +415,8 @@ export class GameApp {
   private exitGarageToMenu(): void {
     const active = getCarById(this.creditsStore.getSelectedCarId());
     this.previewCarId = active.id;
-    this.scene.setCarVisualVariant(active.visualVariant);
+    this.scene.setVehicleModel(active.model);
+    this.sound.setAudioProfile(active.audioProfile);
     this.setMode('menu');
   }
 

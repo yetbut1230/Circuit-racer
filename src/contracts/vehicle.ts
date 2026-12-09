@@ -43,6 +43,11 @@ export interface VehicleConfig {
   finalDriveRatio: number;
   dragCoefficientArea: number;
   downforceCoefficientArea: number;
+  drivetrainLayout?: 'rwd' | 'awd';
+  frontTorqueSplit?: number;
+  peakEngineTorqueNm?: number;
+  yawInertiaScale?: number;
+  rearGripBonus?: number;
 }
 
 export interface VehicleState {

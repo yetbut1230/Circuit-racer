@@ -367,6 +367,15 @@ export class SceneManager {
     this.carVisual.setVisualVariant?.(variant);
   }
 
+  public setVehicleModel(spec: {
+    id: string;
+    modelUrl: string;
+    targetLengthM: number;
+    visualVariant?: string;
+  }): void {
+    this.carVisual.setVehicleModel?.(spec);
+  }
+
   public resetGarageCamera(): void {
     this.cameraRig.resetGarageView();
   }
@@ -395,6 +404,7 @@ export class SceneManager {
     window.removeEventListener('pointercancel', this.onGlobalPointerUp, true);
     window.removeEventListener('resize', this.onResize);
     this.vfxSystem.clear();
+    this.carVisual.dispose?.();
     this.atmosphere.dispose();
     this.postPipeline.dispose();
     disposeEnvironmentMesh(this.environmentGroup);

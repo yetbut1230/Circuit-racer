@@ -15,6 +15,13 @@ export interface WheelContactSample {
   readonly speedMs: number;
 }
 
+export interface CarVisualModelSpec {
+  id: string;
+  modelUrl: string;
+  targetLengthM: number;
+  visualVariant?: string;
+}
+
 export interface CarVisual {
   readonly group: THREE.Group;
   update(
@@ -24,6 +31,8 @@ export interface CarVisual {
   ): readonly WheelContactSample[];
   resetMotion(): void;
   setVisualVariant?(variant: string): void;
+  setVehicleModel?(spec: CarVisualModelSpec): void;
+  dispose?(): void;
 }
 
 export interface GhostVisual {

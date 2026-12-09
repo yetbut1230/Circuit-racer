@@ -3,13 +3,17 @@ import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { clamp, forwardFromYaw, type GhostFrame, type VehicleState, type WheelId } from '../contracts/index';
 import { mergeGeometryParts, type GeometryPart } from './meshMergeUtils';
-import type { CarVisual, GhostVisual, WheelContactSample } from './types';
+import type { CarVisual, CarVisualModelSpec, GhostVisual, WheelContactSample } from './types';
 
-export type { CarVisual, GhostVisual } from './types';
+export type { CarVisual, CarVisualModelSpec, GhostVisual } from './types';
 
-const CAR_MODEL_URL = '/models/car.glb';
+const DEFAULT_CAR_MODEL_SPEC: CarVisualModelSpec = {
+  id: 'porsche-992-gt3-r',
+  modelUrl: '/models/car.glb',
+  targetLengthM: 4.55,
+  visualVariant: 'glb-992-gt3r',
+};
 const DRACO_DECODER_PATH = '/draco/';
-const TARGET_CAR_LENGTH_M = 4.55;
 const GLB_WHEEL_NODES = ['WHEEL_LF', 'WHEEL_RF', 'WHEEL_LR', 'WHEEL_RR'] as const;
 const GLB_DISC_NODES = ['DISC_LF', 'DISC_RF', 'DISC_LR', 'DISC_RR'] as const;
 const GLB_SUSP_NODES = ['SUSP_LF', 'SUSP_RF', 'SUSP_LR', 'SUSP_RR'] as const;
@@ -613,6 +617,57 @@ function createExhaustFlameRig(): {
   return { group: flameGroup, leftFlame, rightFlame, material };
 }
 
+function disposeMaterialAndTextures(mat: THREE.Material, disposedTextures: Set<THREE.Texture>): void {
+  const rec = mat as unknown as Record<string, unknown>;
+  for (const key of [
+    'map',
+    'normalMap',
+    'roughnessMap',
+    'metalnessMap',
+    'emissiveMap',
+    'aoMap',
+    'alphaMap',
+    'bumpMap',
+  ]) {
+    const tex = rec[key];
+    if (tex && (tex as THREE.Texture).isTexture && !disposedTextures.has(tex as THREE.Texture)) {
+      disposedTextures.add(tex as THREE.Texture);
+      (tex as THREE.Texture).dispose();
+    }
+  }
+  mat.dispose();
+}
+
+function disposeObjectTree(root: THREE.Object3D): void {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+
+  root.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.geometry) {
+      geometries.add(mesh.geometry);
+    }
+    if (mesh.material) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        materials.add(m);
+      }
+    }
+  });
+
+  for (const geo of geometries) {
+    geo.dispose();
+  }
+  for (const mat of materials) {
+    disposeMaterialAndTextures(mat, textures);
+  }
+  while (root.children.length > 0) {
+    root.remove(root.children[0]);
+  }
+}
+
 function styleGlbSceneAndCollectRefs(
   root: THREE.Object3D,
   refs: GlbCarRefs,
@@ -635,17 +690,58 @@ function styleGlbSceneAndCollectRefs(
     }
 
     // Strict iPad 60fps shadow policy: only exterior car body shell casts shadow
-    const isMainBodyShell = /exterior_SUB0|GEO_DOOR_L_EXT_Carpaint|GEO_DOOR_R_EXT_Carpaint/i.test(meshName);
+    const isMainBodyShell =
+      /exterior_SUB0|GEO_DOOR_L_EXT_Carpaint|GEO_DOOR_R_EXT_Carpaint/i.test(meshName) ||
+      /LOD_A_(BODY|HOOD|BOOT|DOOR_LEFT|DOOR_RIGHT|FRONTBUMPER|REARBUMPER)_mm_ext/i.test(meshName);
     mesh.castShadow = isMainBodyShell;
     mesh.receiveShadow = isMainBodyShell;
 
-    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
-    for (const mat of mats) {
-      const std = mat as THREE.MeshStandardMaterial;
+    const isSvjRearLight = /LOD_A_BRAKES_|LOD_A_REARBUMPER_mm_lights/i.test(meshName);
+    const isSvjFrontLight = /LOD_A_FRONTBUMPER_mm_lights/i.test(meshName);
+
+    const origMats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    const nextMats: THREE.Material[] = [];
+
+    for (let mi = 0; mi < origMats.length; mi++) {
+      let mat = origMats[mi];
+      let std = mat as THREE.MeshStandardMaterial;
       const mName = std.name || '';
       const combined = `${meshName} ${mName}`;
 
-      if (!styledMaterials.has(mat)) {
+      // Clone SVJ shared lights material per front/rear cluster so brake glow does not light up headlights
+      if (isSvjRearLight && /svj_lights/i.test(mName)) {
+        const cloned = std.clone();
+        if (cloned.map) {
+          cloned.map.colorSpace = THREE.SRGBColorSpace;
+          cloned.map.needsUpdate = true;
+        }
+        cloned.emissive = new THREE.Color(0xff1420);
+        cloned.emissiveIntensity = 0.85;
+        cloned.toneMapped = false;
+        cloned.envMapIntensity = 1.0;
+        mat = cloned;
+        std = cloned;
+        styledMaterials.add(mat);
+        if (!refs.brakeLightMats.includes(std)) {
+          refs.brakeLightMats.push(std);
+        }
+      } else if (isSvjFrontLight && /svj_lights/i.test(mName)) {
+        const cloned = std.clone();
+        if (cloned.map) {
+          cloned.map.colorSpace = THREE.SRGBColorSpace;
+          cloned.map.needsUpdate = true;
+        }
+        cloned.emissive = new THREE.Color(0xeef6ff);
+        cloned.emissiveIntensity = 1.6;
+        cloned.toneMapped = false;
+        cloned.envMapIntensity = 1.0;
+        mat = cloned;
+        std = cloned;
+        styledMaterials.add(mat);
+        if (!refs.frontLightMats.includes(std)) {
+          refs.frontLightMats.push(std);
+        }
+      } else if (!styledMaterials.has(mat)) {
         styledMaterials.add(mat);
 
         // Ensure color textures decode in sRGB without ever replacing original materials or maps
@@ -658,13 +754,13 @@ function styleGlbSceneAndCollectRefs(
           std.emissiveMap.needsUpdate = true;
         }
 
-        if (/Carpaint/i.test(combined)) {
+        if (/Carpaint|svj_ext/i.test(combined)) {
           std.envMapIntensity = 1.45;
-        } else if (/Windows|Windshield|INT_Glass|Glass_Emissive/i.test(combined)) {
+        } else if (/Windows|Windshield|INT_Glass|Glass_Emissive|car_windows/i.test(combined)) {
           std.envMapIntensity = 1.55;
-        } else if (/EXT_RIM|GEO_RIM/i.test(combined)) {
+        } else if (/EXT_RIM|GEO_RIM|svj_wheel/i.test(combined)) {
           std.envMapIntensity = 1.35;
-        } else if (/TIRE|Tyre/i.test(combined)) {
+        } else if (/TIRE|Tyre|tyre_tread/i.test(combined)) {
           std.envMapIntensity = 0.35;
         } else if (/Emissive_Light_Front|AUX_LIGHT|^L0_|^L1_|ST_FRONT/i.test(combined)) {
           std.emissiveIntensity = 2.4;
@@ -680,21 +776,23 @@ function styleGlbSceneAndCollectRefs(
           if (!refs.brakeLightMats.includes(std)) {
             refs.brakeLightMats.push(std);
           }
-        } else if (/DISC|EXT_Disc/i.test(combined)) {
+        } else if (/DISC|EXT_Disc|car_rotor/i.test(combined)) {
           std.emissive = new THREE.Color(0xff4210);
           std.emissiveIntensity = 0;
           std.envMapIntensity = 1.05;
           if (!refs.brakeDiscMats.includes(std)) {
             refs.brakeDiscMats.push(std);
           }
-        } else if (/CALIPER|EXALTS|EXALST/i.test(combined)) {
+        } else if (/CALIPER|EXALTS|EXALST|svj_misc/i.test(combined)) {
           std.envMapIntensity = 1.15;
-        } else if (/COCKPIT|Steer|BELT|NET|WIPER|INT_/i.test(combined)) {
+        } else if (/COCKPIT|Steer|BELT|NET|WIPER|INT_|svj_cab|car_chassis/i.test(combined)) {
           std.envMapIntensity = 0.5;
         } else {
           std.envMapIntensity = 0.95;
         }
       }
+
+      nextMats.push(mat);
 
       if (mat.transparent) continue;
       if (!flashSeen.has(mat)) {
@@ -709,25 +807,124 @@ function styleGlbSceneAndCollectRefs(
         std.isMeshStandardMaterial &&
         !refs.brakeLightMats.includes(std) &&
         !refs.brakeDiscMats.includes(std) &&
-        !/Emissive_Light_Front|AUX_LIGHT|^L0_|^L1_/i.test(combinedName(meshName, mName)) &&
+        !refs.frontLightMats.includes(std) &&
         !refs.flashEmissiveMats.includes(std)
       ) {
         refs.flashEmissiveMats.push(std);
       }
     }
+
+    if (Array.isArray(mesh.material)) {
+      mesh.material = nextMats;
+    } else if (nextMats[0] !== mesh.material) {
+      mesh.material = nextMats[0];
+    }
   });
 }
 
-function combinedName(a: string, b: string): string {
-  return `${a} ${b}`;
+function extractSvjWheelRigs(
+  modelRoot: THREE.Object3D,
+  calibrationRoot: THREE.Object3D,
+  wheelAnchor: THREE.Group,
+  refs: GlbCarRefs,
+): GlbWheelRig[] {
+  const candidates: THREE.Object3D[] = [];
+  const seenRoots = new Set<THREE.Object3D>();
+  modelRoot.traverse((obj) => {
+    if (obj === modelRoot) return;
+    if (!/BRAKE_CALIPER_FRONT_LEFT_mm_misc/i.test(obj.name || '')) return;
+    // Skip child primitives if parent group already matched
+    let p = obj.parent;
+    while (p && p !== modelRoot) {
+      if (seenRoots.has(p)) return;
+      p = p.parent;
+    }
+    seenRoots.add(obj);
+    candidates.push(obj);
+  });
+
+  if (candidates.length < 4) return [];
+
+  const wheelBox = new THREE.Box3();
+  const wheelCenter = new THREE.Vector3();
+  const wheelSize = new THREE.Vector3();
+
+  // Classify 4 assemblies into [FL (x>=0,z>=0), FR (x<0,z>=0), RL (x>=0,z<0), RR (x<0,z<0)]
+  const slotted: Array<{ node: THREE.Object3D; center: THREE.Vector3; size: THREE.Vector3 } | null> = [
+    null,
+    null,
+    null,
+    null,
+  ];
+  for (const node of candidates) {
+    wheelBox.setFromObject(node);
+    wheelBox.getCenter(wheelCenter);
+    wheelBox.getSize(wheelSize);
+    const isFront = wheelCenter.z >= 0;
+    const isLeft = wheelCenter.x >= 0;
+    const slotIdx = (isFront ? 0 : 2) + (isLeft ? 0 : 1);
+    if (!slotted[slotIdx]) {
+      slotted[slotIdx] = { node, center: wheelCenter.clone(), size: wheelSize.clone() };
+    }
+  }
+
+  if (slotted.some((s) => s === null)) return [];
+
+  const wheelRigs: GlbWheelRig[] = [];
+  for (let i = 0; i < 4; i++) {
+    const item = slotted[i]!;
+    const steerPivot = new THREE.Group();
+    steerPivot.name = `svj-wheel-steer-${i}`;
+    steerPivot.position.copy(item.center);
+    wheelAnchor.add(steerPivot);
+
+    const spinPivot = new THREE.Group();
+    spinPivot.name = `svj-wheel-spin-${i}`;
+    steerPivot.add(spinPivot);
+
+    wheelAnchor.updateMatrixWorld(true);
+    calibrationRoot.updateMatrixWorld(true);
+
+    const childMeshes = [...item.node.children];
+    if (childMeshes.length > 0) {
+      for (const child of childMeshes) {
+        const mesh = child as THREE.Mesh;
+        const matName = !Array.isArray(mesh.material) && mesh.material ? mesh.material.name || '' : '';
+        if (/svj_misc/i.test(matName)) {
+          steerPivot.attach(child);
+        } else {
+          spinPivot.attach(child);
+        }
+      }
+    } else {
+      spinPivot.attach(item.node);
+    }
+
+    wheelRigs.push({
+      steerPivot,
+      spinPivot,
+      steerable: i < 2,
+    });
+    refs.wheelCoords[i] = {
+      x: item.center.x,
+      z: item.center.z,
+      radius: clamp(item.size.y * 0.5, 0.24, 0.45),
+    };
+  }
+
+  return wheelRigs;
 }
 
 function loadAndIntegrateCarGlb(
+  spec: CarVisualModelSpec,
+  loadToken: number,
+  isCurrentToken: (token: number) => boolean,
   glbChassisGroup: THREE.Group,
   glbWheelsGroup: THREE.Group,
   exhaustGroup: THREE.Group,
   exhaustFlames: { leftFlame: THREE.Mesh; rightFlame: THREE.Mesh },
   refs: GlbCarRefs,
+  baseFlashCount: number,
   flashTargets: FlashTarget[],
   flashSeen: Set<THREE.Material>,
   onLoaded: () => void,
@@ -740,10 +937,30 @@ function loadAndIntegrateCarGlb(
   loader.setDRACOLoader(dracoLoader);
 
   loader.load(
-    CAR_MODEL_URL,
+    spec.modelUrl,
     (gltf) => {
       try {
         const modelRoot = gltf.scene;
+        if (!isCurrentToken(loadToken)) {
+          disposeObjectTree(modelRoot);
+          return;
+        }
+
+        // Dispose any previously loaded GLB vehicle and reset GLB refs/flash entries cleanly
+        disposeObjectTree(glbChassisGroup);
+        disposeObjectTree(glbWheelsGroup);
+        flashTargets.length = baseFlashCount;
+        flashSeen.clear();
+        for (const t of flashTargets) {
+          flashSeen.add(t.mat);
+        }
+        refs.wheelRigs = [];
+        refs.brakeLightMats = [];
+        refs.frontLightMats = [];
+        refs.brakeDiscMats = [];
+        refs.flashEmissiveMats = [];
+        refs.glbLoaded = false;
+
         // Calibrate inside an origin-aligned root before attaching to moving car groups
         const calibrationRoot = new THREE.Group();
         calibrationRoot.add(modelRoot);
@@ -760,9 +977,13 @@ function loadAndIntegrateCarGlb(
           initialBox.getSize(initialSize);
         }
 
-        // Ensure front faces +Z by checking front-left vs rear-left wheel Z when present
-        const wfCheck = modelRoot.getObjectByName(GLB_WHEEL_NODES[0]);
-        const wrCheck = modelRoot.getObjectByName(GLB_WHEEL_NODES[2]);
+        // Ensure front faces +Z by checking front/rear wheels or front/rear bumpers
+        const wfCheck =
+          modelRoot.getObjectByName(GLB_WHEEL_NODES[0]) ??
+          modelRoot.getObjectByName('LOD_A_FRONTBUMPER_mm_ext');
+        const wrCheck =
+          modelRoot.getObjectByName(GLB_WHEEL_NODES[2]) ??
+          modelRoot.getObjectByName('LOD_A_REARBUMPER_mm_ext');
         if (wfCheck && wrCheck) {
           const wfBox = new THREE.Box3().setFromObject(wfCheck);
           const wrBox = new THREE.Box3().setFromObject(wrCheck);
@@ -776,7 +997,8 @@ function loadAndIntegrateCarGlb(
           }
         }
 
-        const scaleFactor = TARGET_CAR_LENGTH_M / Math.max(initialSize.z, 0.001);
+        const targetLen = spec.targetLengthM > 1 ? spec.targetLengthM : 4.55;
+        const scaleFactor = targetLen / Math.max(initialSize.z, 0.001);
         modelRoot.scale.multiplyScalar(scaleFactor);
         calibrationRoot.updateMatrixWorld(true);
 
@@ -797,7 +1019,7 @@ function loadAndIntegrateCarGlb(
 
         // Build detached origin anchor for wheel pivots so attach() keeps calibrated positions
         const wheelAnchor = new THREE.Group();
-        const wheelRigs: GlbWheelRig[] = [];
+        let wheelRigs: GlbWheelRig[] = [];
         const wheelBox = new THREE.Box3();
         const wheelCenter = new THREE.Vector3();
         const wheelSize = new THREE.Vector3();
@@ -841,8 +1063,14 @@ function loadAndIntegrateCarGlb(
           };
         }
 
-        // Calibrate exhaust backfire flame placement from GEO_EXALST if present
-        const exhaustNode = modelRoot.getObjectByName('GEO_EXALST');
+        if (wheelRigs.length === 0) {
+          wheelRigs = extractSvjWheelRigs(modelRoot, calibrationRoot, wheelAnchor, refs);
+        }
+
+        // Calibrate exhaust backfire flame placement from GEO_EXALST (Porsche) or LOD_A_EXHAUST_mm_ext (SVJ)
+        const exhaustNode =
+          modelRoot.getObjectByName('GEO_EXALST') ??
+          modelRoot.getObjectByName('LOD_A_EXHAUST_mm_ext');
         if (exhaustNode) {
           const exBox = new THREE.Box3().setFromObject(exhaustNode);
           const exCenter = new THREE.Vector3();
@@ -851,8 +1079,9 @@ function loadAndIntegrateCarGlb(
           exBox.getSize(exSize);
           const tipZ = exBox.min.z - 0.02;
           const tipY = exBox.min.y + Math.min(0.14, exSize.y * 0.35);
-          exhaustFlames.leftFlame.position.set(exCenter.x + 0.11, tipY, tipZ);
-          exhaustFlames.rightFlame.position.set(exCenter.x - 0.11, tipY, tipZ);
+          const pipeSpread = exhaustNode.name === 'LOD_A_EXHAUST_mm_ext' ? 0.14 : 0.11;
+          exhaustFlames.leftFlame.position.set(exCenter.x + pipeSpread, tipY, tipZ);
+          exhaustFlames.rightFlame.position.set(exCenter.x - pipeSpread, tipY, tipZ);
         }
 
         styleGlbSceneAndCollectRefs(modelRoot, refs, flashTargets, flashSeen);
@@ -869,14 +1098,14 @@ function loadAndIntegrateCarGlb(
         exhaustGroup.visible = false;
         onLoaded();
       } catch (err) {
-        console.warn('[carMeshBuilder] Failed to integrate GLB car, keeping procedural fallback:', err);
+        console.warn(`[carMeshBuilder] Failed to integrate ${spec.modelUrl}, keeping procedural fallback:`, err);
       } finally {
         dracoLoader.dispose();
       }
     },
     undefined,
     (err) => {
-      console.warn('[carMeshBuilder] Failed to load /models/car.glb, keeping procedural fallback:', err);
+      console.warn(`[carMeshBuilder] Failed to load ${spec.modelUrl}, keeping procedural fallback:`, err);
       dracoLoader.dispose();
     },
   );
@@ -1424,22 +1653,64 @@ export function buildCarMesh(): CarVisual {
     }
   });
 
-  loadAndIntegrateCarGlb(
-    glbChassisGroup,
-    glbWheelsGroup,
-    exhaustRig.group,
-    exhaustRig,
-    glbRefs,
-    flashTargets,
-    flashSeen,
-    applyVisualVariant,
-  );
+  const baseFlashCount = flashTargets.length;
+  let activeModelSpec: CarVisualModelSpec = { ...DEFAULT_CAR_MODEL_SPEC };
+  let activeLoadToken = 0;
+
+  const startLoadModel = (spec: CarVisualModelSpec): void => {
+    activeModelSpec = { ...spec };
+    if (spec.visualVariant) {
+      desiredVariant = spec.visualVariant;
+    }
+    const token = ++activeLoadToken;
+    glbRefs.glbActive = false;
+    glbRefs.glbLoaded = false;
+    glbChassisGroup.visible = false;
+    glbWheelsGroup.visible = false;
+    fallbackChassisGroup.visible = true;
+    fallbackWheelsGroup.visible = true;
+
+    loadAndIntegrateCarGlb(
+      spec,
+      token,
+      (t) => t === activeLoadToken,
+      glbChassisGroup,
+      glbWheelsGroup,
+      exhaustRig.group,
+      exhaustRig,
+      glbRefs,
+      baseFlashCount,
+      flashTargets,
+      flashSeen,
+      applyVisualVariant,
+    );
+  };
+
+  startLoadModel(activeModelSpec);
 
   return {
     group,
     setVisualVariant(variant: string): void {
       desiredVariant = variant;
       applyVisualVariant();
+    },
+    setVehicleModel(spec: CarVisualModelSpec): void {
+      if (
+        spec.modelUrl === activeModelSpec.modelUrl &&
+        Math.abs(spec.targetLengthM - activeModelSpec.targetLengthM) < 0.01 &&
+        glbRefs.glbLoaded
+      ) {
+        if (spec.visualVariant) {
+          desiredVariant = spec.visualVariant;
+          applyVisualVariant();
+        }
+        return;
+      }
+      startLoadModel(spec);
+    },
+    dispose(): void {
+      activeLoadToken += 1;
+      disposeObjectTree(group);
     },
     resetMotion(): void {
       hasPrevState = false;

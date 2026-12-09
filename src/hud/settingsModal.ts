@@ -48,6 +48,7 @@ const ICON_LAYOUT = createSvg(
 );
 const ICON_PLAY = createSvg('<polygon points="6 4 20 12 6 20 6 4"/>');
 const ICON_RESTART = createSvg('<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>');
+const ICON_GARAGE = createSvg('<path d="M3 9.5 12 4l9 5.5V20H3V9.5Z"/><path d="M7 20v-7h10v7"/>');
 
 export class SettingsModal {
   private readonly root: HTMLDivElement;
@@ -171,7 +172,8 @@ export class SettingsModal {
           <span>重新開始 Restart</span>
         </button>
         <button type="button" class="hud-session-btn" data-go-garage>
-          <span>車庫 Garage</span>
+          <span class="hud-btn-icon">${ICON_GARAGE}</span>
+          <span>切换车辆 / 车库 Garage</span>
         </button>
         <button type="button" class="hud-session-btn" data-go-menu>
           <span>主選單 Menu</span>

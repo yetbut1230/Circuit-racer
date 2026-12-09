@@ -37,10 +37,11 @@ export function evaluateEngineTorqueNm(rpm: number, config: VehicleConfig): numb
     0,
     1.05,
   );
-  // High-revving naturally aspirated Flat-6 pull peaking near 8,200-8,500 RPM
+  const peakTorque = config.peakEngineTorqueNm ?? PEAK_ENGINE_TORQUE_NM;
+  // High-revving naturally aspirated torque curve peaking near upper-mid/redline range
   const curve = 0.58 + 0.42 * Math.sin(norm * Math.PI * 0.78);
   const revLimiter = rpm > config.redlineRpm ? clamp(1 - (rpm - config.redlineRpm) / 300, 0, 1) : 1;
-  return PEAK_ENGINE_TORQUE_NM * curve * revLimiter;
+  return peakTorque * curve * revLimiter;
 }
 
 export function getGearRatio(gear: number, config: VehicleConfig): number {

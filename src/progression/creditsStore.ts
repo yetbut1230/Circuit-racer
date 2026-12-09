@@ -25,6 +25,11 @@ function sanitizeProfile(raw: Partial<PlayerProfile> | null | undefined): Player
   const validIds = new Set(CAR_CATALOG.map((c) => c.id));
 
   const ownedSet = new Set<string>([starterId]);
+  for (const car of CAR_CATALOG) {
+    if (car.priceCr <= 0) {
+      ownedSet.add(car.id);
+    }
+  }
   if (raw && Array.isArray(raw.ownedCarIds)) {
     for (const id of raw.ownedCarIds) {
       if (typeof id === 'string' && validIds.has(id)) {

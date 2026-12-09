@@ -78,10 +78,10 @@ export class GarageOverlay {
         <div class="garage-spec-head">
           <div>
             <div class="garage-brand" data-car-brand>PORSCHE MOTORSPORT // 2024</div>
-            <h2 class="garage-car-name" data-car-name>911 GT3 R #91</h2>
-            <div class="garage-car-sub" data-car-sub>E-TECK MANTHEY FIA GT3 SPEC</div>
+            <h2 class="garage-car-name" data-car-name>Porsche 992 GT3 R</h2>
+            <div class="garage-car-sub" data-car-sub>E-TECK MANTHEY #91 · FIA GT3</div>
           </div>
-          <span class="garage-class-tag" data-car-cat>GT3 CLASS</span>
+          <span class="garage-class-tag" data-car-cat>GT3 R · RWD</span>
         </div>
 
         <p class="garage-car-desc" data-car-desc></p>
@@ -93,7 +93,7 @@ export class GarageOverlay {
           </div>
           <div class="garage-metric">
             <span class="garage-metric-label">WEIGHT</span>
-            <strong class="garage-metric-val" data-metric-kg>1,250 KG</strong>
+            <strong class="garage-metric-val" data-metric-kg>1,180 KG</strong>
           </div>
           <div class="garage-metric">
             <span class="garage-metric-label">TOP SPEED</span>
@@ -102,13 +102,13 @@ export class GarageOverlay {
         </div>
 
         <div class="garage-bars">
-          ${['马力 POWER', '加速 ACCEL', '操控 HANDLING', '下压力 AERO']
+          ${['极速 TOP SPEED', '加速 ACCEL', '操控 HANDLING']
             .map(
               (label, idx) => `
             <div class="garage-bar-row">
               <div class="garage-bar-meta">
                 <span>${label}</span>
-                <span class="garage-bar-num" data-stat-num="${idx}">84</span>
+                <span class="garage-bar-num" data-stat-num="${idx}">86</span>
               </div>
               <div class="garage-bar-track">
                 <div class="garage-bar-fill" data-stat-fill="${idx}"></div>
@@ -137,7 +137,7 @@ export class GarageOverlay {
     this.actionBoxEl = this.root.querySelector('[data-garage-action-box]') as HTMLDivElement;
     this.railEl = this.root.querySelector('[data-garage-rail]') as HTMLDivElement;
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       this.statBarEls.push(this.root.querySelector(`[data-stat-fill="${i}"]`) as HTMLDivElement);
       this.statValEls.push(this.root.querySelector(`[data-stat-num="${i}"]`) as HTMLSpanElement);
     }
@@ -205,19 +205,18 @@ export class GarageOverlay {
     this.carBrandEl.textContent = `${car.brand} // ${car.year}`;
     this.carNameEl.textContent = car.name;
     this.carSubtitleEl.textContent = car.subtitle;
-    this.carCategoryEl.textContent = car.category;
+    this.carCategoryEl.textContent = car.layoutBadge;
     this.carDescEl.textContent = car.description;
     this.powerPsEl.textContent = `${car.stats.powerPs} PS`;
     this.weightKgEl.textContent = `${car.stats.weightKg.toLocaleString('en-US')} KG`;
     this.topSpeedEl.textContent = `${car.stats.topSpeedKmh} KM/H`;
 
     const scores = [
-      car.stats.powerScore,
+      car.stats.topSpeedScore,
       car.stats.accelScore,
       car.stats.handlingScore,
-      car.stats.aeroScore,
     ];
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 3; i++) {
       this.statValEls[i].textContent = String(scores[i]);
       this.statBarEls[i].style.transform = `scaleX(${(scores[i] / 100).toFixed(3)})`;
     }
@@ -234,7 +233,7 @@ export class GarageOverlay {
     } else if (owned) {
       this.actionBoxEl.innerHTML = `
         <div class="garage-action-split">
-          <button type="button" class="garage-cta is-equip" data-garage-cmd="equip">选择并装备</button>
+          <button type="button" class="garage-cta is-equip" data-garage-cmd="equip">切换装备</button>
           <button type="button" class="garage-cta is-race" data-garage-cmd="race">直接出战</button>
         </div>
       `;
@@ -263,20 +262,38 @@ export class GarageOverlay {
       btn.classList.toggle('is-active', isPreview);
       btn.classList.toggle('is-equipped', isEquipped);
       btn.classList.toggle('is-locked', !isOwned);
+      btn.setAttribute('aria-pressed', isPreview ? 'true' : 'false');
 
       const statusHtml = isEquipped
-        ? '<span class="garage-tab-badge is-equipped">已装备</span>'
+        ? '<span class="garage-tab-badge is-equipped">当前出战</span>'
         : isOwned
-          ? '<span class="garage-tab-badge is-owned">已拥有</span>'
+          ? '<span class="garage-tab-badge is-owned">点击切换</span>'
           : `<span class="garage-tab-badge is-price"><img src="/icons/credits.svg" alt="" aria-hidden="true" />${formatCredits(entry.priceCr)}</span>`;
 
       btn.innerHTML = `
         <div class="garage-tab-top">
-          <span class="garage-tab-cat">${entry.category}</span>
+          <span class="garage-tab-layout">${entry.layoutBadge}</span>
           ${statusHtml}
         </div>
         <div class="garage-tab-name">${entry.name}</div>
-        <div class="garage-tab-spec">${entry.stats.powerPs} PS · ${entry.stats.weightKg} KG</div>
+        <div class="garage-tab-spec">${entry.stats.powerPs} PS · ${entry.stats.topSpeedKmh} KM/H</div>
+        <div class="garage-tab-mini-bars">
+          <div class="garage-mini-bar">
+            <span>极速</span>
+            <div class="garage-mini-track"><div class="garage-mini-fill" style="transform:scaleX(${(entry.stats.topSpeedScore / 100).toFixed(3)})"></div></div>
+            <strong>${entry.stats.topSpeedScore}</strong>
+          </div>
+          <div class="garage-mini-bar">
+            <span>加速</span>
+            <div class="garage-mini-track"><div class="garage-mini-fill" style="transform:scaleX(${(entry.stats.accelScore / 100).toFixed(3)})"></div></div>
+            <strong>${entry.stats.accelScore}</strong>
+          </div>
+          <div class="garage-mini-bar">
+            <span>操控</span>
+            <div class="garage-mini-track"><div class="garage-mini-fill" style="transform:scaleX(${(entry.stats.handlingScore / 100).toFixed(3)})"></div></div>
+            <strong>${entry.stats.handlingScore}</strong>
+          </div>
+        </div>
       `;
     }
   }

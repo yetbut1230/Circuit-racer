@@ -3,7 +3,7 @@ export {
   getCarById,
   type CarCatalogEntry,
   type CarStatsSpec,
-  type CarVisualVariant,
+  type VehicleModelSpec,
 } from './carCatalog';
 export {
   CreditsStore,

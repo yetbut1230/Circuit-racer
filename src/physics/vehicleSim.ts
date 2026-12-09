@@ -545,6 +545,9 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
     loads.RL = Math.max(100, rearAxleLoadN * 0.5 + latTransferN * 0.52);
     loads.RR = Math.max(100, rearAxleLoadN * 0.5 - latTransferN * 0.52);
 
+    const isAwd = cfg.drivetrainLayout === 'awd';
+    const frontSplit = isAwd ? clamp(cfg.frontTorqueSplit ?? 0.34, 0, 0.5) : 0;
+
     if (driftActive && this.driftDir !== 0) {
       const { dragRateS, throttleScale } = computeDriftSpeedPenalty(
         this.driftAngleDeg,
@@ -553,11 +556,16 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
       const driftThrottle = assistOut.appliedThrottle * throttleScale;
       this.appliedThrottle = driftThrottle;
 
+      const frontOmegaAvg =
+        0.5 * (this.wheels.FL.angularVelocityRadS + this.wheels.FR.angularVelocityRadS);
       const rearOmegaAvg =
         0.5 * (this.wheels.RL.angularVelocityRadS + this.wheels.RR.angularVelocityRadS);
+      const drivenOmegaAvg = isAwd
+        ? frontSplit * frontOmegaAvg + (1 - frontSplit) * rearOmegaAvg
+        : rearOmegaAvg;
       this.drivetrainInput.throttle = driftThrottle;
       this.drivetrainInput.brake = rawBrake;
-      this.drivetrainInput.wheelAngularVelocityAvg = rearOmegaAvg;
+      this.drivetrainInput.wheelAngularVelocityAvg = drivenOmegaAvg;
       this.drivetrainInput.forwardSpeedMs = Math.max(0, vFwd);
       this.drivetrainInput.shiftUp = shiftUp;
       this.drivetrainInput.shiftDown = shiftDown;
@@ -598,7 +606,7 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
       const nextVelYaw = normalizeAngle(velYaw - this.driftDir * inwardTurnRate * dt);
 
       const rawDriveAccel = dtOut.driveTorqueNm / cfg.wheelRadiusM / cfg.massKg;
-      const maxTractionAccel = 11.5 * avgSurfaceGrip;
+      const maxTractionAccel = (isAwd ? 12.8 : 11.5) * avgSurfaceGrip;
       const driveAccel = clamp(rawDriveAccel, -maxTractionAccel, maxTractionAccel);
       const brakeDecel = rawBrake * 15.5 * avgSurfaceGrip;
       const aeroAndRollDecel = (aeroDragN + avgRollingRes * totalStaticN) / cfg.massKg;
@@ -639,7 +647,7 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
           0.68,
         );
         ws.loadN = loads[w.id];
-        ws.slipRatio = w.isFront ? -rawBrake * 0.08 : rearSlip;
+        ws.slipRatio = w.isFront ? (isAwd ? rearSlip * 0.32 : -rawBrake * 0.08) : rearSlip;
         ws.slipAngleRad = this.driftAngleRad;
         ws.angularVelocityRadS =
           (nextSpeed / cfg.wheelRadiusM) * (w.isFront ? 1.0 : rearSpinBoost);
@@ -672,12 +680,17 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
 
     this.appliedThrottle = assistOut.appliedThrottle;
 
-    // Step drivetrain (RWD: driven by RL & RR)
+    // Step drivetrain (RWD or AWD split)
+    const frontOmegaAvg =
+      0.5 * (this.wheels.FL.angularVelocityRadS + this.wheels.FR.angularVelocityRadS);
     const rearOmegaAvg =
       0.5 * (this.wheels.RL.angularVelocityRadS + this.wheels.RR.angularVelocityRadS);
+    const drivenOmegaAvg = isAwd
+      ? frontSplit * frontOmegaAvg + (1 - frontSplit) * rearOmegaAvg
+      : rearOmegaAvg;
     this.drivetrainInput.throttle = assistOut.appliedThrottle;
     this.drivetrainInput.brake = rawBrake;
-    this.drivetrainInput.wheelAngularVelocityAvg = rearOmegaAvg;
+    this.drivetrainInput.wheelAngularVelocityAvg = drivenOmegaAvg;
     this.drivetrainInput.forwardSpeedMs = vFwd;
     this.drivetrainInput.shiftUp = shiftUp;
     this.drivetrainInput.shiftDown = shiftDown;
@@ -721,7 +734,9 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
       const slipAngleRad = Math.atan2(vLocalRight, denom);
 
       const wheelGrip = !w.isFront
-        ? surface.gripMultiplier * GRIP_STABILITY_TUNING.NORMAL_REAR_GRIP_MULTIPLIER
+        ? surface.gripMultiplier *
+          GRIP_STABILITY_TUNING.NORMAL_REAR_GRIP_MULTIPLIER *
+          (cfg.rearGripBonus ?? 1.0)
         : surface.gripMultiplier;
 
       this.tireInput.loadN = loads[w.id];
@@ -732,7 +747,9 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
       this.tireInput.forwardSpeedMs = vLocalFwd;
       const tireForces = computeTireForces(this.tireInput);
 
-      const driveTorque = w.isFront ? 0 : dtOut.driveTorqueNm * 0.5;
+      const driveTorque = w.isFront
+        ? dtOut.driveTorqueNm * (frontSplit * 0.5)
+        : dtOut.driveTorqueNm * ((1 - frontSplit) * 0.5);
       const brakeBias = w.isFront ? 0.62 : 0.38;
       const handbrakeDragFactor =
         !w.isFront && rawHandbrake > 0 && this.driftState === 'idle'
@@ -802,7 +819,11 @@ export class VehicleSimulatorImpl implements VehicleSimulator {
     this.position.z += this.velocity.z * dt;
     this.position.y = avgHeight;
 
-    const yawInertia = cfg.massKg * (cfg.wheelbaseM ** 2 + cfg.trackWidthM ** 2) * 0.22;
+    const yawInertia =
+      cfg.massKg *
+      (cfg.wheelbaseM ** 2 + cfg.trackWidthM ** 2) *
+      0.22 *
+      (cfg.yawInertiaScale ?? 1.0);
     const normalYawDampTorque =
       -this.yawRate *
       GRIP_STABILITY_TUNING.NORMAL_YAW_DAMPING_S *
