@@ -1,4 +1,4 @@
-import type { RenderFrameState } from '../contracts/index';
+import type { RacingLineMode, RenderFrameState } from '../contracts/index';
 import {
   DEFAULT_KEY_BINDINGS,
   KEYBIND_ACTION_META,
@@ -25,6 +25,8 @@ export interface SettingsModalOptions {
   onRestart: () => void;
   onReturnToMenu?: () => void;
   onOpenGarage?: () => void;
+  onSetRacingLineMode?: (mode: RacingLineMode) => void;
+  onToggleCameraShake?: () => void;
   onOpenLayoutEditor: () => void;
   onResetHudLayout: () => void;
 }
@@ -68,6 +70,8 @@ export class SettingsModal {
   private readonly chipMute: HTMLButtonElement;
   private readonly chipAbs: HTMLButtonElement;
   private readonly chipTc: HTMLButtonElement;
+  private readonly chipShake: HTMLButtonElement;
+  private readonly lineModeBtns: Record<RacingLineMode, HTMLButtonElement>;
 
   private readonly tabKeyboardBtn: HTMLButtonElement;
   private readonly tabTouchBtn: HTMLButtonElement;
@@ -86,12 +90,13 @@ export class SettingsModal {
   private listeningAction: RebindableAction | null = null;
   private pendingConflict: PendingConflict | null = null;
 
-  private lastLineState: boolean | null = null;
+  private lastLineMode: RacingLineMode | null = null;
   private lastSkyText = '';
   private lastGfxText = '';
   private lastMuted: boolean | null = null;
   private lastAbsOn: boolean | null = null;
   private lastTcOn: boolean | null = null;
+  private lastShakeOn: boolean | null = null;
 
   private readonly unsubBindings: () => void;
   private readonly cleanupListeners: Array<() => void> = [];
@@ -181,12 +186,22 @@ export class SettingsModal {
       </div>
 
       <div class="hud-modal-chips">
-        <button type="button" class="hud-chip-btn" data-chip="line">LINE ON · L</button>
+        <button type="button" class="hud-chip-btn" data-chip="line">走线: 全开启 · L</button>
         <button type="button" class="hud-chip-btn" data-chip="sky">SUN: GOLDEN · V</button>
         <button type="button" class="hud-chip-btn" data-chip="gfx">GFX: HIGH · G</button>
         <button type="button" class="hud-chip-btn" data-chip="mute">AUDIO ON · M</button>
         <button type="button" class="hud-chip-btn" data-chip="abs">ABS ON · B</button>
         <button type="button" class="hud-chip-btn" data-chip="tc">TC ON · T</button>
+        <button type="button" class="hud-chip-btn" data-chip="shake">镜头微震: 开</button>
+      </div>
+
+      <div class="hud-line-mode-bar" aria-label="理想走线引导模式">
+        <span class="hud-line-mode-label">理想走线引导 · RACING LINE (L)</span>
+        <div class="hud-line-mode-group">
+          <button type="button" class="hud-line-mode-btn" data-line-mode="full">全开启</button>
+          <button type="button" class="hud-line-mode-btn" data-line-mode="braking">仅弯道刹车区</button>
+          <button type="button" class="hud-line-mode-btn" data-line-mode="off">关闭</button>
+        </div>
       </div>
 
       <div class="hud-modal-tabs" role="tablist">
@@ -248,6 +263,12 @@ export class SettingsModal {
     this.chipMute = this.dialog.querySelector('[data-chip="mute"]') as HTMLButtonElement;
     this.chipAbs = this.dialog.querySelector('[data-chip="abs"]') as HTMLButtonElement;
     this.chipTc = this.dialog.querySelector('[data-chip="tc"]') as HTMLButtonElement;
+    this.chipShake = this.dialog.querySelector('[data-chip="shake"]') as HTMLButtonElement;
+    this.lineModeBtns = {
+      full: this.dialog.querySelector('[data-line-mode="full"]') as HTMLButtonElement,
+      braking: this.dialog.querySelector('[data-line-mode="braking"]') as HTMLButtonElement,
+      off: this.dialog.querySelector('[data-line-mode="off"]') as HTMLButtonElement,
+    };
 
     this.tabKeyboardBtn = this.dialog.querySelector('[data-tab="keyboard"]') as HTMLButtonElement;
     this.tabTouchBtn = this.dialog.querySelector('[data-tab="touch"]') as HTMLButtonElement;
@@ -273,6 +294,10 @@ export class SettingsModal {
     this.bindButton(this.chipMute, () => this.options.onAction('toggleMute'));
     this.bindButton(this.chipAbs, () => this.options.onAction('toggleAbs'));
     this.bindButton(this.chipTc, () => this.options.onAction('toggleTc'));
+    this.bindButton(this.chipShake, () => this.options.onToggleCameraShake?.());
+    this.bindButton(this.lineModeBtns.full, () => this.options.onSetRacingLineMode?.('full'));
+    this.bindButton(this.lineModeBtns.braking, () => this.options.onSetRacingLineMode?.('braking'));
+    this.bindButton(this.lineModeBtns.off, () => this.options.onSetRacingLineMode?.('off'));
 
     this.bindButton(this.tabKeyboardBtn, () => this.setActiveTab('keyboard'));
     this.bindButton(this.tabTouchBtn, () => this.setActiveTab('touch'));
@@ -389,10 +414,20 @@ export class SettingsModal {
   }
 
   public syncFrame(frame: RenderFrameState): void {
-    if (frame.showRacingLine !== this.lastLineState) {
-      this.lastLineState = frame.showRacingLine;
-      this.chipLine.textContent = frame.showRacingLine ? 'LINE ON · L' : 'LINE OFF · L';
-      this.chipLine.classList.toggle('is-active', frame.showRacingLine);
+    const lineMode: RacingLineMode =
+      frame.racingLineMode ?? (frame.showRacingLine ? 'full' : 'off');
+    if (lineMode !== this.lastLineMode) {
+      this.lastLineMode = lineMode;
+      this.chipLine.textContent =
+        lineMode === 'full'
+          ? '走线: 全开启 · L'
+          : lineMode === 'braking'
+            ? '走线: 仅弯道 · L'
+            : '走线: 关闭 · L';
+      this.chipLine.classList.toggle('is-active', lineMode !== 'off');
+      this.lineModeBtns.full.classList.toggle('is-active', lineMode === 'full');
+      this.lineModeBtns.braking.classList.toggle('is-active', lineMode === 'braking');
+      this.lineModeBtns.off.classList.toggle('is-active', lineMode === 'off');
     }
 
     const skyText = `${formatLightingPreset(frame.lightingPreset)} · V`;
@@ -423,6 +458,13 @@ export class SettingsModal {
       this.lastTcOn = frame.vehicle.assists.tc;
       this.chipTc.textContent = frame.vehicle.assists.tc ? 'TC ON · T' : 'TC OFF · T';
       this.chipTc.classList.toggle('is-active', frame.vehicle.assists.tc);
+    }
+
+    const shakeOn = frame.cameraShakeEnabled ?? true;
+    if (shakeOn !== this.lastShakeOn) {
+      this.lastShakeOn = shakeOn;
+      this.chipShake.textContent = shakeOn ? '镜头微震: 开' : '镜头微震: 关';
+      this.chipShake.classList.toggle('is-active', shakeOn);
     }
   }
 

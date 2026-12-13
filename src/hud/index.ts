@@ -50,7 +50,9 @@ export {
   type SafeAreaInsets,
   type ViewportLayoutMetrics,
 } from './hudLayout';
+export { CalloutToastOverlay } from './calloutToast';
 export { CreditsBadgeController, type CreditsGainAnimationOptions } from './creditsBadge';
+export { DriftArcMeter } from './driftArcMeter';
 export { HudLayoutEditor, type HudLayoutEditorOptions } from './layoutEditor';
 export { MenuOverlay, type MenuOverlayOptions } from './menuOverlay';
 export { GarageOverlay, type GarageOverlayOptions } from './garageOverlay';
@@ -59,6 +61,7 @@ export {
   type RaceResultsSummary,
   type ResultsOverlayOptions,
 } from './resultsOverlay';
-export { MinimapRenderer } from './minimapRenderer';
+export { MinimapRenderer, type CornerSeverity, type UpcomingCornerAlert } from './minimapRenderer';
+export { RallyCornerSign } from './rallyCornerSign';
 export { SettingsModal, type SettingsModalOptions, type SettingsTab } from './settingsModal';
 export { TouchControlsOverlay } from './touchControls';

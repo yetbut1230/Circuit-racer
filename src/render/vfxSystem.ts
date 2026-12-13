@@ -3,7 +3,8 @@ import { clamp, type GraphicsQuality, type SurfaceType, type VehicleState } from
 import type { VfxSystem, WheelContactSample } from './types';
 
 const MAX_SKID_QUADS = 400;
-const SKID_Y = 0.015;
+const SKID_Y_OFFSET = 0.018;
+const SMOKE_Y_OFFSET = 0.11;
 const SKID_MIN_STEP_SQ = 0.04; // 0.20m minimum quad length
 const SKID_MAX_STEP_SQ = 9.0;  // 3.0m teleport cutoff
 
@@ -15,7 +16,8 @@ const QUALITY_BUDGET: Record<GraphicsQuality, { count: number; rateScale: number
 };
 
 const COLOR_SMOKE = new THREE.Color(0xd8dde3);
-const COLOR_DRIFT_SMOKE = new THREE.Color(0xedf1f5);
+const COLOR_DRIFT_SMOKE = new THREE.Color(0xdce3ec);
+const COLOR_DRIFT_SMOKE_CORE = new THREE.Color(0xf6f9fc);
 const COLOR_GRAVEL = new THREE.Color(0xc4ab82);
 const COLOR_GRASS = new THREE.Color(0x6b6f44);
 
@@ -82,8 +84,10 @@ export function createVfxSystem(): VfxSystem {
 
   function writeSkidQuad(
     p0x: number,
+    p0y: number,
     p0z: number,
     p1x: number,
+    p1y: number,
     p1z: number,
     latX: number,
     latZ: number,
@@ -95,19 +99,19 @@ export function createVfxSystem(): VfxSystem {
 
     // v0: prev - lat, v1: prev + lat, v2: curr + lat, v3: curr - lat
     positions[pBase] = p0x - latX;
-    positions[pBase + 1] = SKID_Y;
+    positions[pBase + 1] = p0y;
     positions[pBase + 2] = p0z - latZ;
 
     positions[pBase + 3] = p0x + latX;
-    positions[pBase + 4] = SKID_Y;
+    positions[pBase + 4] = p0y;
     positions[pBase + 5] = p0z + latZ;
 
     positions[pBase + 6] = p1x + latX;
-    positions[pBase + 7] = SKID_Y;
+    positions[pBase + 7] = p1y;
     positions[pBase + 8] = p1z + latZ;
 
     positions[pBase + 9] = p1x - latX;
-    positions[pBase + 10] = SKID_Y;
+    positions[pBase + 10] = p1y;
     positions[pBase + 11] = p1z - latZ;
 
     for (let k = 0; k < 4; k++) {
@@ -128,7 +132,7 @@ export function createVfxSystem(): VfxSystem {
     roughness: 0.96,
     metalness: 0.0,
     transparent: true,
-    opacity: 0.24,
+    opacity: 0.30,
     depthWrite: false,
   });
 
@@ -182,6 +186,7 @@ export function createVfxSystem(): VfxSystem {
 
   function spawnParticle(
     wx: number,
+    wy: number,
     wz: number,
     vxCar: number,
     vzCar: number,
@@ -194,7 +199,7 @@ export function createVfxSystem(): VfxSystem {
     particleCursor = (particleCursor + 1) % maxActiveParticles;
 
     px[slot] = wx + (nextRand() - 0.5) * 0.24;
-    py[slot] = 0.08 + nextRand() * 0.08;
+    py[slot] = wy + SMOKE_Y_OFFSET + nextRand() * 0.08;
     pz[slot] = wz + (nextRand() - 0.5) * 0.24;
 
     // Kick slightly behind wheel motion and upward
@@ -204,10 +209,19 @@ export function createVfxSystem(): VfxSystem {
 
     pAge[slot] = 0;
     if (surface === 'asphalt') {
-      pLife[slot] = (isDriftSmoke ? 0.68 : 0.55) + nextRand() * 0.35;
-      pBaseScale[slot] = (isDriftSmoke ? 0.18 : 0.14) + nextRand() * 0.09;
-      pGrowRate[slot] = (isDriftSmoke ? 0.72 : 0.55) + nextRand() * 0.38;
-      particleMesh.setColorAt(slot, isDriftSmoke ? COLOR_DRIFT_SMOKE : COLOR_SMOKE);
+      if (isDriftSmoke) {
+        const denseCore = (slot & 1) === 0;
+        pLife[slot] = (denseCore ? 0.72 : 0.92) + nextRand() * 0.26;
+        pBaseScale[slot] = (denseCore ? 0.22 : 0.16) + nextRand() * 0.08;
+        pGrowRate[slot] = (denseCore ? 0.62 : 0.94) + nextRand() * 0.34;
+        pvy[slot] = (denseCore ? 0.55 : 0.92) + nextRand() * 0.75;
+        particleMesh.setColorAt(slot, denseCore ? COLOR_DRIFT_SMOKE_CORE : COLOR_DRIFT_SMOKE);
+      } else {
+        pLife[slot] = 0.55 + nextRand() * 0.35;
+        pBaseScale[slot] = 0.14 + nextRand() * 0.09;
+        pGrowRate[slot] = 0.55 + nextRand() * 0.38;
+        particleMesh.setColorAt(slot, COLOR_SMOKE);
+      }
     } else if (surface === 'gravel') {
       pLife[slot] = 0.50 + nextRand() * 0.35;
       pBaseScale[slot] = 0.13 + nextRand() * 0.08;
@@ -287,7 +301,17 @@ export function createVfxSystem(): VfxSystem {
                 dirtyStartQuad = skidHead;
               }
               dirtyQuadCount++;
-              writeSkidQuad(prev.x, prev.z, c.worldPos.x, c.worldPos.z, latX, latZ, alpha);
+              writeSkidQuad(
+                prev.x,
+                prev.y + SKID_Y_OFFSET,
+                prev.z,
+                c.worldPos.x,
+                c.worldPos.y + SKID_Y_OFFSET,
+                c.worldPos.z,
+                latX,
+                latZ,
+                alpha,
+              );
               prev.copy(c.worldPos);
             }
           } else {
@@ -321,7 +345,15 @@ export function createVfxSystem(): VfxSystem {
           if (toSpawn > 0) {
             emitAccum[i] -= toSpawn;
             for (let s = 0; s < toSpawn; s++) {
-              spawnParticle(c.worldPos.x, c.worldPos.z, state.velocity.x, state.velocity.z, c.surface, driftSmoke);
+              spawnParticle(
+                c.worldPos.x,
+                c.worldPos.y,
+                c.worldPos.z,
+                state.velocity.x,
+                state.velocity.z,
+                c.surface,
+                driftSmoke,
+              );
             }
           }
         } else {

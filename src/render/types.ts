@@ -4,6 +4,7 @@ import type { GhostFrame, GraphicsQuality, SurfaceType, VehicleState, WheelId } 
 export interface TrackVisual {
   readonly group: THREE.Group;
   setCountdownLights(litCount: number): void;
+  dispose?(): void;
 }
 
 export interface WheelContactSample {
@@ -32,6 +33,7 @@ export interface CarVisual {
   resetMotion(): void;
   setVisualVariant?(variant: string): void;
   setVehicleModel?(spec: CarVisualModelSpec): void;
+  setNightMode?(enabled: boolean): void;
   dispose?(): void;
 }
 

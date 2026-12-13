@@ -10,6 +10,8 @@ export type LightingPreset = 'golden' | 'daylight' | 'overcast';
 
 export type GraphicsQuality = 'high' | 'medium' | 'low';
 
+export type RacingLineMode = 'full' | 'braking' | 'off';
+
 export interface RenderFrameState {
   vehicle: VehicleState;
   race: RaceSessionState;
@@ -17,10 +19,12 @@ export interface RenderFrameState {
   gameMode?: GameMode;
   credits?: number;
   showRacingLine: boolean;
+  racingLineMode?: RacingLineMode;
   muted: boolean;
   alpha: number;
   lightingPreset?: LightingPreset;
   graphicsQuality?: GraphicsQuality;
+  cameraShakeEnabled?: boolean;
   fps?: number;
   hudHidden?: boolean;
   paused?: boolean;

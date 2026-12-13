@@ -275,9 +275,21 @@ export function readSafeAreaInsets(): SafeAreaInsets {
 }
 
 export function measureViewportLayoutMetrics(hudRoot?: HTMLElement | null): ViewportLayoutMetrics {
-  const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-  const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-  const safeArea = readSafeAreaInsets();
+  const vw =
+    typeof window !== 'undefined'
+      ? (window.visualViewport?.width ?? window.innerWidth)
+      : 1280;
+  const vh =
+    typeof window !== 'undefined'
+      ? (window.visualViewport?.height ?? window.innerHeight)
+      : 720;
+  const rawSafe = readSafeAreaInsets();
+  const safeArea: SafeAreaInsets = {
+    top: Math.max(12, rawSafe.top + 8),
+    right: Math.max(20, rawSafe.right + 12),
+    bottom: Math.max(26, rawSafe.bottom + 18),
+    left: Math.max(20, rawSafe.left + 12),
+  };
 
   let topExclusionPx = safeArea.top + DEFAULT_TOP_EXCLUSION_PX;
   const topCluster = hudRoot?.querySelector('.hud-top-center') as HTMLElement | null;

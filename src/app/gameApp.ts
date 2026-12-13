@@ -7,14 +7,18 @@ import type {
   GraphicsQuality,
   LightingPreset,
   RaceSessionState,
+  RacingLineMode,
   RenderFrameState,
   StorageAdapter,
   SurfaceType,
+  TrackQuery,
   VehicleSimulator,
   VehicleState,
 } from '../contracts';
 import { FIXED_DT } from '../contracts';
+import { ActionCalloutEngine } from '../game/actionCalloutEngine';
 import {
+  CalloutToastOverlay,
   GarageOverlay,
   HudController,
   MenuOverlay,
@@ -24,13 +28,24 @@ import {
 import { InputManager, isTouchDevice } from '../input';
 import { createVehicleSimulator } from '../physics';
 import { CreditsStore, getCarById, type CarCatalogEntry } from '../progression';
-import { createRaceEngine } from '../race';
+import { createRaceEngine, evaluateMedal } from '../race';
 import { SceneManager } from '../render';
-import { createGpCircuit01 } from '../track';
+import {
+  DEFAULT_TRACK_ID,
+  TRACK_REGISTRY,
+  TRACK_STORAGE_KEY,
+  createTrackById,
+  getTrackBestLapMs,
+  getTrackCatalogEntry,
+  type TrackId,
+} from '../track';
 
 const CAMERA_MODES: readonly CameraMode[] = ['chase', 'tcam', 'hood'];
 const LIGHTING_PRESETS: readonly LightingPreset[] = ['golden', 'daylight', 'overcast'];
 const GRAPHICS_QUALITIES: readonly GraphicsQuality[] = ['high', 'medium', 'low'];
+const RACING_LINE_MODES: readonly RacingLineMode[] = ['full', 'braking', 'off'];
+const RACING_LINE_MODE_STORAGE_KEY = 'circuit-racer:racing-line-mode:v1';
+const CAMERA_SHAKE_STORAGE_KEY = 'circuit-racer:camera-shake:v1';
 const MAX_FRAME_DT = 0.05;
 const RECOVERY_COOLDOWN_S = 1.0;
 const RECOVERY_FLASH_DURATION_S = 0.8;
@@ -121,14 +136,9 @@ function fillAudioTelemetry(
 export class GameApp {
   private readonly storage = createLocalStorageAdapter();
   private readonly creditsStore = new CreditsStore(this.storage);
-  private readonly track = createGpCircuit01();
+  private track: TrackQuery;
   private vehicle: VehicleSimulator;
-  private readonly race = createRaceEngine({
-    totalLaps: 3,
-    countdownSeconds: 3.5,
-    storage: this.storage,
-    trackId: this.track.definition.id,
-  });
+  private race: ReturnType<typeof createRaceEngine>;
   private readonly input = new InputManager(true);
   private readonly scene: SceneManager;
   private readonly hud: HudController;
@@ -136,12 +146,15 @@ export class GameApp {
   private readonly menuOverlay: MenuOverlay;
   private readonly garageOverlay: GarageOverlay;
   private readonly resultsOverlay: ResultsOverlay;
+  private readonly calloutToast: CalloutToastOverlay;
+  private readonly calloutEngine: ActionCalloutEngine;
   private readonly sound = new SoundEngine();
 
   private mode: GameMode = 'menu';
   private previewCarId: string;
   private raceRewardAwarded = false;
   private preRaceBestLapTimeMs: number | null = null;
+  private lastCalloutSectorSeq = 0;
   private sessionDriftCount = 0;
   private sessionDriftTimeS = 0;
   private sessionHighRiskDriftTimeS = 0;
@@ -159,7 +172,8 @@ export class GameApp {
   private cameraIndex = 0;
   private lightingIndex = 0;
   private qualityIndex = isTouchDevice() ? 1 : 0;
-  private showRacingLine = true;
+  private racingLineMode: RacingLineMode = 'full';
+  private cameraShakeEnabled = true;
   private muted = false;
   private hudHidden = false;
   private paused = false;
@@ -208,9 +222,27 @@ export class GameApp {
   };
 
   constructor(private readonly container: HTMLElement) {
+    const savedTrackId = this.storage.getItem(TRACK_STORAGE_KEY);
+    const initialTrackEntry = getTrackCatalogEntry(savedTrackId ?? DEFAULT_TRACK_ID);
+    this.track = createTrackById(initialTrackEntry.id);
+    this.race = createRaceEngine({
+      totalLaps: 3,
+      countdownSeconds: 3.5,
+      storage: this.storage,
+      trackId: this.track.definition.id,
+    });
+
     const initialCar = getCarById(this.creditsStore.getSelectedCarId());
     this.previewCarId = initialCar.id;
     this.vehicle = createVehicleSimulator(initialCar.physicsOverrides);
+    const savedLineMode = this.storage.getItem(RACING_LINE_MODE_STORAGE_KEY);
+    if (savedLineMode === 'full' || savedLineMode === 'braking' || savedLineMode === 'off') {
+      this.racingLineMode = savedLineMode;
+    }
+    const savedShake = this.storage.getItem(CAMERA_SHAKE_STORAGE_KEY);
+    if (savedShake === '0' || savedShake === 'false') {
+      this.cameraShakeEnabled = false;
+    }
 
     this.scene = new SceneManager(container, this.track);
     this.scene.setVehicleModel(initialCar.model);
@@ -244,6 +276,13 @@ export class GameApp {
           this.hud.closeSettings();
           this.enterGarage();
         },
+        onSetRacingLineMode: (mode) => {
+          this.setRacingLineMode(mode);
+        },
+        onToggleCameraShake: () => {
+          this.cameraShakeEnabled = !this.cameraShakeEnabled;
+          this.storage.setItem(CAMERA_SHAKE_STORAGE_KEY, this.cameraShakeEnabled ? '1' : '0');
+        },
         onLayoutEditorOpenChange: (editorOpen) => {
           if (editorOpen && this.mode === 'racing') {
             this.setPaused(true);
@@ -264,6 +303,9 @@ export class GameApp {
       },
       onOpenSettings: () => {
         this.hud.openSettings(true, this.buildRenderFrameState(this.vehicle.getState(), false));
+      },
+      onSelectTrack: (trackId) => {
+        this.selectTrack(trackId);
       },
     });
 
@@ -324,6 +366,9 @@ export class GameApp {
         this.sound.playCreditTick(isFinal);
       },
     });
+
+    this.calloutToast = new CalloutToastOverlay(container);
+    this.calloutEngine = new ActionCalloutEngine(this.calloutToast);
 
     this.unsubscribeCredits = this.creditsStore.onChange(() => {
       this.syncOverlays();
@@ -423,8 +468,35 @@ export class GameApp {
   private syncOverlays(): void {
     const profile = this.creditsStore.getProfile();
     const activeCar = getCarById(profile.selectedCarId);
-    this.menuOverlay.sync(profile.credits, activeCar);
+    const bestLapsByTrack: Partial<Record<TrackId, number | null>> = {};
+    for (const entry of TRACK_REGISTRY) {
+      bestLapsByTrack[entry.id] = getTrackBestLapMs(this.storage, entry.id);
+    }
+    const activeTrackId = getTrackCatalogEntry(this.track.definition.id).id;
+    this.menuOverlay.sync(profile.credits, activeCar, activeTrackId, bestLapsByTrack);
     this.garageOverlay.sync(profile, this.previewCarId);
+  }
+
+  public selectTrack(trackId: TrackId): void {
+    const entry = getTrackCatalogEntry(trackId);
+    this.storage.setItem(TRACK_STORAGE_KEY, entry.id);
+    if (this.track.definition.id === entry.id) {
+      this.syncOverlays();
+      return;
+    }
+
+    const nextTrack = createTrackById(entry.id);
+    this.track = nextTrack;
+    this.race = createRaceEngine({
+      totalLaps: 3,
+      countdownSeconds: 3.5,
+      storage: this.storage,
+      trackId: nextTrack.definition.id,
+    });
+    this.scene.setTrack(nextTrack);
+    this.hud.setTrack(nextTrack);
+    this.resetToGrid();
+    this.syncOverlays();
   }
 
   private setMode(nextMode: GameMode): void {
@@ -442,6 +514,7 @@ export class GameApp {
     }
     this.hud.setRacingHudVisible(nextMode === 'racing' || nextMode === 'paused');
     this.touchControls.setModeVisible(nextMode === 'racing');
+    this.calloutToast.setVisible(nextMode === 'racing' && !this.hudHidden);
 
     if (nextMode !== 'paused' && nextMode !== 'menu') {
       this.hud.closeSettings();
@@ -481,6 +554,7 @@ export class GameApp {
     this.menuOverlay.destroy();
     this.garageOverlay.destroy();
     this.resultsOverlay.destroy();
+    this.calloutToast.destroy();
     this.hud.destroy();
     this.scene.destroy();
     this.sound.destroy();
@@ -490,6 +564,8 @@ export class GameApp {
     const { position, yaw } = this.track.definition.spawnPose;
     this.vehicle.reset(position, yaw);
     this.race.reset();
+    this.calloutEngine.reset();
+    this.calloutToast.clear();
     this.scene.clearVfx();
     this.scene.onVehicleRecovered(this.vehicle.getState());
     this.accumulator = 0;
@@ -506,6 +582,7 @@ export class GameApp {
     this.sessionHighRiskDriftTimeS = 0;
     this.sessionMaxDriftAngleDeg = 0;
     this.wasDriftingInRace = false;
+    this.lastCalloutSectorSeq = 0;
     this.preRaceBestLapTimeMs = this.race.getState().bestLapTimeMs;
   }
 
@@ -527,7 +604,10 @@ export class GameApp {
       this.sessionDriftTimeS >= 1.0
         ? Math.min(100, Math.round(this.sessionDriftTimeS * 8 + this.sessionHighRiskDriftTimeS * 6))
         : 0;
-    const totalEarned = finishReward + newBestBonus + driftBonus;
+    const { skillBonus, actionCount: skillActionCount } = this.calloutEngine.getSummary();
+    const medal = evaluateMedal(this.track.definition.id, sessionBestLapMs);
+    const medalBonus = medal.bonusCr;
+    const totalEarned = finishReward + newBestBonus + driftBonus + skillBonus + medalBonus;
 
     const startBalance = this.creditsStore.getCredits();
     this.creditsStore.awardCredits(totalEarned);
@@ -548,6 +628,11 @@ export class GameApp {
       finishReward,
       newBestBonus,
       driftBonus,
+      skillBonus,
+      skillActionCount,
+      medalTier: medal.tier,
+      medalLabel: medal.labelZh,
+      medalBonus,
       totalEarned,
     });
   }
@@ -562,6 +647,12 @@ export class GameApp {
     this.pendingShiftDown = false;
   }
 
+  private setRacingLineMode(mode: RacingLineMode): void {
+    if (this.racingLineMode === mode) return;
+    this.racingLineMode = mode;
+    this.storage.setItem(RACING_LINE_MODE_STORAGE_KEY, mode);
+  }
+
   private buildRenderFrameState(
     vehicleState: VehicleState,
     drivingInputActive: boolean,
@@ -572,11 +663,13 @@ export class GameApp {
       cameraMode: CAMERA_MODES[this.cameraIndex],
       gameMode: this.mode,
       credits: this.creditsStore.getCredits(),
-      showRacingLine: this.showRacingLine,
+      showRacingLine: this.racingLineMode !== 'off',
+      racingLineMode: this.racingLineMode,
       muted: this.muted,
       alpha: this.accumulator / FIXED_DT,
       lightingPreset: LIGHTING_PRESETS[this.lightingIndex],
       graphicsQuality: GRAPHICS_QUALITIES[this.qualityIndex],
+      cameraShakeEnabled: this.cameraShakeEnabled,
       fps: this.smoothedFps,
       hudHidden: this.hudHidden,
       paused: this.paused,
@@ -622,8 +715,9 @@ export class GameApp {
     if (polled.toggleQuality) {
       this.qualityIndex = (this.qualityIndex + 1) % GRAPHICS_QUALITIES.length;
     }
-    if (polled.toggleRacingLine && isRacing) {
-      this.showRacingLine = !this.showRacingLine;
+    if (polled.toggleRacingLine) {
+      const idx = RACING_LINE_MODES.indexOf(this.racingLineMode);
+      this.setRacingLineMode(RACING_LINE_MODES[(idx + 1) % RACING_LINE_MODES.length]);
     }
     if (polled.toggleMute) {
       this.muted = !this.muted;
@@ -631,6 +725,7 @@ export class GameApp {
     }
     if (polled.toggleHud && isRacing) {
       this.hudHidden = !this.hudHidden;
+      this.calloutToast.setVisible(!this.hudHidden);
     }
 
     if (isRacing) {
@@ -672,6 +767,14 @@ export class GameApp {
         this.accumulator -= FIXED_DT;
 
         if (raceState.phase === 'running') {
+          this.calloutEngine.step(vehicleState, this.track, FIXED_DT);
+          const sectorEvt = raceState.lastSectorEvent;
+          if (sectorEvt && sectorEvt.seq !== this.lastCalloutSectorSeq) {
+            this.lastCalloutSectorSeq = sectorEvt.seq;
+            if (sectorEvt.status === 'purple') {
+              this.calloutEngine.notifySectorPb(sectorEvt.sector, sectorEvt.timeMs);
+            }
+          }
           const isDrifting =
             vehicleState.driftState === 'drifting' ||
             vehicleState.driftStage === 'safe' ||

@@ -6,7 +6,9 @@ import { CameraRig } from './cameraRig';
 import { buildCarMesh, buildGhostCarMesh } from './carMeshBuilder';
 import { buildEnvironmentMesh, disposeEnvironmentMesh } from './environmentBuilder';
 import { PostPipeline } from './postPipeline';
-import { buildRacingLineOverlay } from './racingLineOverlay';
+import { createDynamicRacingLine, type DynamicRacingLine } from './racingLineBuilder';
+import { buildTokyoEnvironmentMesh, disposeTokyoEnvironmentMesh } from './tokyoEnvironmentBuilder';
+import { buildTokyoTrackMesh, disposeTokyoTrackMesh } from './tokyoTrackBuilder';
 import { buildTrackMesh } from './trackMeshBuilder';
 import type { CarVisual, GhostVisual, TrackVisual, VfxSystem } from './types';
 import { createVfxSystem } from './vfxSystem';
@@ -24,9 +26,10 @@ export class SceneManager {
   private readonly camera: THREE.PerspectiveCamera;
   private readonly atmosphere: AtmosphereManager;
   private readonly postPipeline: PostPipeline;
-  private readonly environmentGroup: THREE.Group;
-  private readonly trackVisual: TrackVisual;
-  private readonly racingLineMesh: THREE.Mesh;
+  private environmentGroup!: THREE.Group;
+  private trackVisual!: TrackVisual;
+  private racingLine!: DynamicRacingLine;
+  private currentIsNight = false;
   private readonly carVisual: CarVisual;
   private readonly ghostVisual: GhostVisual;
   private readonly vfxSystem: VfxSystem;
@@ -275,15 +278,6 @@ export class SceneManager {
     this.atmosphere = new AtmosphereManager(this.scene, this.renderer);
     this.postPipeline = new PostPipeline(this.renderer, this.scene, this.camera, width, height);
 
-    this.trackVisual = buildTrackMesh(track);
-    this.scene.add(this.trackVisual.group);
-
-    this.environmentGroup = buildEnvironmentMesh(track);
-    this.scene.add(this.environmentGroup);
-
-    this.racingLineMesh = buildRacingLineOverlay(track);
-    this.scene.add(this.racingLineMesh);
-
     this.carVisual = buildCarMesh();
     this.scene.add(this.carVisual.group);
 
@@ -292,6 +286,8 @@ export class SceneManager {
 
     this.vfxSystem = createVfxSystem();
     this.scene.add(this.vfxSystem.group);
+
+    this.mountTrack(track);
 
     const canvas = this.renderer.domElement;
     canvas.addEventListener('pointerdown', this.onOrbitPointerDown);
@@ -340,7 +336,8 @@ export class SceneManager {
     this.atmosphere.setShadowQuality(graphicsQuality);
     this.postPipeline.setQuality(graphicsQuality);
 
-    this.racingLineMesh.visible = frame.showRacingLine && this.currentGameMode === 'racing';
+    const racingLineMode = frame.racingLineMode ?? (frame.showRacingLine ? 'full' : 'off');
+    this.racingLine.update(frame.vehicle, racingLineMode, this.currentGameMode === 'racing');
     this.trackVisual.setCountdownLights(
       this.currentGameMode === 'racing' ? frame.race.countdownLights : 0,
     );
@@ -350,6 +347,7 @@ export class SceneManager {
     this.vfxSystem.update(contacts, frame.vehicle, dt);
 
     this.ghostVisual.update(this.currentGameMode === 'racing' ? frame.race.ghostSample : null);
+    const shakeEnabled = (frame.cameraShakeEnabled ?? true) && graphicsQuality !== 'low';
     this.cameraRig.update(
       this.camera,
       frame.vehicle,
@@ -357,10 +355,56 @@ export class SceneManager {
       dt,
       this.orbitLocked,
       this.currentGameMode,
+      shakeEnabled,
     );
 
-    this.atmosphere.updateSunTarget(frame.vehicle.position.x, frame.vehicle.position.z);
+    this.atmosphere.updateSunTarget(
+      frame.vehicle.position.x,
+      frame.vehicle.position.z,
+      frame.vehicle.position.y,
+    );
     this.postPipeline.render();
+  }
+
+  private unmountTrack(): void {
+    this.vfxSystem.clear();
+    this.scene.remove(this.racingLine.mesh);
+    this.racingLine.dispose();
+    this.scene.remove(this.trackVisual.group);
+    if (this.trackVisual.dispose) {
+      this.trackVisual.dispose();
+    } else if (this.currentIsNight) {
+      disposeTokyoTrackMesh(this.trackVisual.group);
+    }
+    this.scene.remove(this.environmentGroup);
+    if (this.currentIsNight) {
+      disposeTokyoEnvironmentMesh(this.environmentGroup);
+    } else {
+      disposeEnvironmentMesh(this.environmentGroup);
+    }
+  }
+
+  private mountTrack(track: TrackQuery): void {
+    const isNight = track.definition.theme === 'tokyo-night';
+    this.currentIsNight = isNight;
+    this.atmosphere.setNightMode(isNight);
+    this.carVisual.setNightMode?.(isNight);
+
+    this.trackVisual = isNight ? buildTokyoTrackMesh(track) : buildTrackMesh(track);
+    this.scene.add(this.trackVisual.group);
+
+    this.environmentGroup = isNight
+      ? buildTokyoEnvironmentMesh(track)
+      : buildEnvironmentMesh(track);
+    this.scene.add(this.environmentGroup);
+
+    this.racingLine = createDynamicRacingLine(track);
+    this.scene.add(this.racingLine.mesh);
+  }
+
+  public setTrack(track: TrackQuery): void {
+    this.unmountTrack();
+    this.mountTrack(track);
   }
 
   public setCarVisualVariant(variant: string): void {
@@ -403,11 +447,10 @@ export class SceneManager {
     window.removeEventListener('pointerup', this.onGlobalPointerUp, true);
     window.removeEventListener('pointercancel', this.onGlobalPointerUp, true);
     window.removeEventListener('resize', this.onResize);
-    this.vfxSystem.clear();
+    this.unmountTrack();
     this.carVisual.dispose?.();
     this.atmosphere.dispose();
     this.postPipeline.dispose();
-    disposeEnvironmentMesh(this.environmentGroup);
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }

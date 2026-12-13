@@ -298,6 +298,7 @@ export class TouchControlsOverlay {
       window.addEventListener('touchstart', this.onFirstTouch, { passive: true, once: true });
       window.addEventListener('resize', this.onResize);
       window.addEventListener('orientationchange', this.onResize);
+      window.visualViewport?.addEventListener('resize', this.onResize);
     }
   }
 
@@ -465,6 +466,7 @@ export class TouchControlsOverlay {
       window.removeEventListener('touchstart', this.onFirstTouch);
       window.removeEventListener('resize', this.onResize);
       window.removeEventListener('orientationchange', this.onResize);
+      window.visualViewport?.removeEventListener('resize', this.onResize);
     }
     if (typeof document !== 'undefined') {
       document.body.classList.remove('touch-controls-active');

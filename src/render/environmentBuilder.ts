@@ -1,7 +1,11 @@
 import * as THREE from 'three';
 import { wrapArcLength } from '../contracts/math';
 import type { TrackQuery } from '../contracts/index';
-import { batchGroupByMaterial, mergeGeometryParts, type GeometryPart } from './meshMergeUtils';
+import {
+  buildGlbEnvironmentFoliage,
+  disposeGlbEnvironmentFoliage,
+} from './envFoliageLoader';
+import { batchGroupByMaterial } from './meshMergeUtils';
 
 const BASE_TERRAIN_Y = -0.05;
 
@@ -1609,324 +1613,6 @@ function buildUndulatingTerrain(
   return terrain;
 }
 
-/**
- * Build merged multi-species foliage (~390 trees in natural groves + hillside scatter).
- * Every tree & shrub anchors at y = sampleTerrainHeight(x, z) - 0.12.
- * All InstancedMesh strictly castShadow = false.
- */
-function buildMultiSpeciesFoliage(
-  track: TrackQuery,
-  obstacles: readonly ObstacleRect[],
-  minX: number,
-  maxX: number,
-  minZ: number,
-  maxZ: number,
-  sampleTerrainHeight: (x: number, z: number) => number,
-): THREE.Group {
-  const group = new THREE.Group();
-  const total = track.definition.totalLength;
-  const barrierOffset = track.definition.barrierOffset ?? 8;
-  const rand = createRng(9001);
-
-  interface FoliageInstance {
-    x: number;
-    y: number;
-    z: number;
-    scale: number;
-    heightScale: number;
-    rotY: number;
-    colorIdx: number;
-    species: 0 | 1 | 2; // 0: 3-tier pine, 1: multi-lobed broadleaf oak, 2: slender cypress + shrub
-  }
-
-  // Generate ~20 natural hillside grove centers outside the track corridor
-  const groveCenters: Array<{ x: number; z: number; radius: number }> = [];
-  for (let g = 0; g < 22; g++) {
-    const s = ((g + rand() * 0.7) / 22) * total;
-    const c = track.sampleCenterline(s);
-    const side: 1 | -1 = g % 2 === 0 ? -1 : 1;
-    const dist = c.halfWidth + barrierOffset + 24 + rand() * 95;
-    groveCenters.push({
-      x: c.position.x + c.right.x * side * dist,
-      z: c.position.z + c.right.z * side * dist,
-      radius: 18 + rand() * 26,
-    });
-  }
-
-  const trees: FoliageInstance[] = [];
-  const targetCount = 396;
-  const maxAttempts = 6400;
-  const minTreeDistSq = 3.8 * 3.8;
-
-  const spanX = maxX - minX + 440;
-  const spanZ = maxZ - minZ + 440;
-  const originX = minX - 220;
-  const originZ = minZ - 220;
-
-  for (let attempt = 0; attempt < maxAttempts && trees.length < targetCount; attempt++) {
-    let x: number;
-    let z: number;
-
-    const mode = attempt % 5;
-    if (mode < 2 && groveCenters.length > 0) {
-      // Natural grove cluster
-      const grove = groveCenters[Math.floor(rand() * groveCenters.length)];
-      const angle = rand() * Math.PI * 2;
-      const r = Math.sqrt(rand()) * grove.radius;
-      x = grove.x + Math.cos(angle) * r;
-      z = grove.z + Math.sin(angle) * r;
-    } else if (mode < 4) {
-      // Trackside hillside backdrop band
-      const s = rand() * total;
-      const c = track.sampleCenterline(s);
-      const side = rand() < 0.5 ? -1 : 1;
-      const dist = c.halfWidth + barrierOffset + 12 + rand() * 145;
-      const d = side * dist;
-      x = c.position.x + c.right.x * d + (rand() - 0.5) * 18;
-      z = c.position.z + c.right.z * d + (rand() - 0.5) * 18;
-    } else {
-      // Broad outer hillside scatter
-      x = originX + rand() * spanX;
-      z = originZ + rand() * spanZ;
-    }
-
-    const { s, d } = track.worldToFrenet({ x, y: 0, z });
-    const c = track.sampleCenterline(s);
-    if (Math.abs(d) <= Math.max(barrierOffset + 9.5, c.halfWidth + barrierOffset + 9.5)) {
-      continue;
-    }
-
-    let hitsObstacle = false;
-    for (let i = 0; i < obstacles.length; i++) {
-      if (isPointNearObstacle(x, z, obstacles[i], 5.0)) {
-        hitsObstacle = true;
-        break;
-      }
-    }
-    if (hitsObstacle) continue;
-
-    let tooClose = false;
-    for (let i = 0; i < trees.length; i++) {
-      const dx = x - trees[i].x;
-      const dz = z - trees[i].z;
-      if (dx * dx + dz * dz < minTreeDistSq) {
-        tooClose = true;
-        break;
-      }
-    }
-    if (tooClose) continue;
-
-    const rSpecies = rand();
-    const species: 0 | 1 | 2 = rSpecies < 0.44 ? 0 : rSpecies < 0.78 ? 1 : 2;
-    trees.push({
-      x,
-      y: sampleTerrainHeight(x, z) - 0.12,
-      z,
-      scale: 0.74 + rand() * 0.72,
-      heightScale: 0.85 + rand() * 0.42,
-      rotY: rand() * Math.PI * 2,
-      colorIdx: Math.floor(rand() * 6),
-      species,
-    });
-  }
-
-  if (trees.length === 0) return group;
-
-  const pines = trees.filter((t) => t.species === 0);
-  const oaks = trees.filter((t) => t.species === 1);
-  const cypresses = trees.filter((t) => t.species === 2);
-
-  // Open-ended tapered trunk extended slightly downward to anchor into slopes
-  const trunkGeo = new THREE.CylinderGeometry(0.19, 0.35, 2.7, 6, 1, true);
-  trunkGeo.translate(0, 1.05, 0);
-  const trunkMat = new THREE.MeshStandardMaterial({
-    color: '#4c382a',
-    roughness: 0.92,
-    metalness: 0.0,
-  });
-
-  // Shared flat-shaded foliage material (multiplies vertex color vertical AO × instanceColor)
-  const foliageMat = new THREE.MeshStandardMaterial({
-    color: '#ffffff',
-    vertexColors: true,
-    roughness: 0.86,
-    metalness: 0.0,
-    flatShading: true,
-  });
-
-  const greenShades = [
-    new THREE.Color('#285230'),
-    new THREE.Color('#34683b'),
-    new THREE.Color('#224529'),
-    new THREE.Color('#3f7239'),
-    new THREE.Color('#4a743b'),
-    new THREE.Color('#2d5a39'),
-  ];
-
-  const trunkMesh = new THREE.InstancedMesh(trunkGeo, trunkMat, trees.length);
-  trunkMesh.castShadow = false;
-  trunkMesh.receiveShadow = false;
-
-  const dummy = new THREE.Object3D();
-  for (let i = 0; i < trees.length; i++) {
-    const t = trees[i];
-    dummy.position.set(t.x, t.y, t.z);
-    dummy.rotation.set(0, t.rotY, 0);
-    dummy.scale.set(t.scale, t.scale * t.heightScale, t.scale);
-    dummy.updateMatrix();
-    trunkMesh.setMatrixAt(i, dummy.matrix);
-  }
-  trunkMesh.instanceMatrix.needsUpdate = true;
-  group.add(trunkMesh);
-
-  // Species 0: Merged 3-tier layered Pine conifers (1 draw call)
-  if (pines.length > 0) {
-    const c1 = new THREE.ConeGeometry(2.0, 3.5, 6);
-    const c2 = new THREE.ConeGeometry(1.48, 3.0, 6);
-    const c3 = new THREE.ConeGeometry(0.96, 2.35, 6);
-    const pineParts: GeometryPart[] = [
-      { geo: c1, matrix: new THREE.Matrix4().makeTranslation(0, 3.3, 0), color: 0xcfd6cf },
-      {
-        geo: c2,
-        matrix: new THREE.Matrix4()
-          .makeTranslation(0, 5.0, 0)
-          .multiply(new THREE.Matrix4().makeRotationY(0.45)),
-        color: 0xe8efe6,
-      },
-      {
-        geo: c3,
-        matrix: new THREE.Matrix4()
-          .makeTranslation(0, 6.45, 0)
-          .multiply(new THREE.Matrix4().makeRotationY(0.92)),
-        color: 0xffffff,
-      },
-    ];
-    const pineGeo = mergeGeometryParts(pineParts, true);
-    c1.dispose();
-    c2.dispose();
-    c3.dispose();
-
-    const pineMesh = new THREE.InstancedMesh(pineGeo, foliageMat, pines.length);
-    pineMesh.castShadow = false;
-    pineMesh.receiveShadow = false;
-    for (let i = 0; i < pines.length; i++) {
-      const t = pines[i];
-      dummy.position.set(t.x, t.y, t.z);
-      dummy.rotation.set(0, t.rotY, 0);
-      dummy.scale.set(t.scale, t.scale * t.heightScale, t.scale);
-      dummy.updateMatrix();
-      pineMesh.setMatrixAt(i, dummy.matrix);
-      pineMesh.setColorAt(i, greenShades[t.colorIdx]);
-    }
-    pineMesh.instanceMatrix.needsUpdate = true;
-    if (pineMesh.instanceColor) pineMesh.instanceColor.needsUpdate = true;
-    group.add(pineMesh);
-  }
-
-  // Species 1: Merged 3-lobe Broadleaf Oaks (1 draw call)
-  if (oaks.length > 0) {
-    const l1 = new THREE.IcosahedronGeometry(1.78, 0);
-    const l2 = new THREE.IcosahedronGeometry(1.38, 0);
-    const l3 = new THREE.IcosahedronGeometry(1.22, 0);
-    const oakParts: GeometryPart[] = [
-      {
-        geo: l1,
-        matrix: new THREE.Matrix4()
-          .makeTranslation(0, 3.85, 0)
-          .multiply(new THREE.Matrix4().makeScale(1.18, 0.92, 1.08)),
-        color: 0xd8e0d6,
-      },
-      {
-        geo: l2,
-        matrix: new THREE.Matrix4()
-          .makeTranslation(0.95, 4.45, 0.45)
-          .multiply(new THREE.Matrix4().makeScale(0.96, 0.86, 0.94)),
-        color: 0xf6fbf2,
-      },
-      {
-        geo: l3,
-        matrix: new THREE.Matrix4()
-          .makeTranslation(-0.82, 4.2, -0.52)
-          .multiply(new THREE.Matrix4().makeScale(0.92, 0.82, 0.92)),
-        color: 0xe4ece0,
-      },
-    ];
-    const oakGeo = mergeGeometryParts(oakParts, true);
-    l1.dispose();
-    l2.dispose();
-    l3.dispose();
-
-    const oakMesh = new THREE.InstancedMesh(oakGeo, foliageMat, oaks.length);
-    oakMesh.castShadow = false;
-    oakMesh.receiveShadow = false;
-    for (let i = 0; i < oaks.length; i++) {
-      const t = oaks[i];
-      dummy.position.set(t.x, t.y, t.z);
-      dummy.rotation.set(0, t.rotY, 0);
-      dummy.scale.set(t.scale, t.scale * t.heightScale, t.scale);
-      dummy.updateMatrix();
-      oakMesh.setMatrixAt(i, dummy.matrix);
-      oakMesh.setColorAt(i, greenShades[(t.colorIdx + 2) % greenShades.length]);
-    }
-    oakMesh.instanceMatrix.needsUpdate = true;
-    if (oakMesh.instanceColor) oakMesh.instanceColor.needsUpdate = true;
-    group.add(oakMesh);
-  }
-
-  // Species 2: Slender Cypress spires + terrain-aligned undergrowth Shrub clusters (2 draw calls)
-  if (cypresses.length > 0) {
-    const rawCypress = new THREE.ConeGeometry(0.86, 6.2, 6);
-    const cypressGeo = mergeGeometryParts(
-      [{ geo: rawCypress, matrix: new THREE.Matrix4().makeTranslation(0, 3.55, 0), color: 0xeaf0e6 }],
-      true,
-    );
-    rawCypress.dispose();
-
-    const rawShrub = new THREE.IcosahedronGeometry(1.12, 0);
-    const shrubGeo = mergeGeometryParts(
-      [{ geo: rawShrub, matrix: new THREE.Matrix4().makeTranslation(0, 0.58, 0), color: 0xe6eee0 }],
-      true,
-    );
-    rawShrub.dispose();
-
-    const cypressMesh = new THREE.InstancedMesh(cypressGeo, foliageMat, cypresses.length);
-    const shrubMesh = new THREE.InstancedMesh(shrubGeo, foliageMat, cypresses.length);
-    cypressMesh.castShadow = false;
-    cypressMesh.receiveShadow = false;
-    shrubMesh.castShadow = false;
-    shrubMesh.receiveShadow = false;
-
-    for (let i = 0; i < cypresses.length; i++) {
-      const t = cypresses[i];
-      const hs = t.scale * t.heightScale;
-
-      dummy.position.set(t.x, t.y, t.z);
-      dummy.rotation.set(0, t.rotY, 0);
-      dummy.scale.set(t.scale, hs, t.scale);
-      dummy.updateMatrix();
-      cypressMesh.setMatrixAt(i, dummy.matrix);
-      cypressMesh.setColorAt(i, greenShades[t.colorIdx]);
-
-      const sx = t.x + Math.cos(t.rotY) * 1.65;
-      const sz = t.z + Math.sin(t.rotY) * 1.65;
-      const sy = sampleTerrainHeight(sx, sz) - 0.12;
-      dummy.position.set(sx, sy, sz);
-      dummy.rotation.set(0, t.rotY * 1.7, 0);
-      dummy.scale.set(t.scale * 1.12, t.scale * 0.68, t.scale * 0.96);
-      dummy.updateMatrix();
-      shrubMesh.setMatrixAt(i, dummy.matrix);
-      shrubMesh.setColorAt(i, greenShades[(t.colorIdx + 3) % greenShades.length]);
-    }
-    cypressMesh.instanceMatrix.needsUpdate = true;
-    shrubMesh.instanceMatrix.needsUpdate = true;
-    if (cypressMesh.instanceColor) cypressMesh.instanceColor.needsUpdate = true;
-    if (shrubMesh.instanceColor) shrubMesh.instanceColor.needsUpdate = true;
-    group.add(cypressMesh, shrubMesh);
-  }
-
-  return group;
-}
-
 function buildHorizonHillsRingGeometry(
   centerX: number,
   centerZ: number,
@@ -2332,18 +2018,14 @@ export function buildEnvironmentMesh(track: TrackQuery): THREE.Group {
   root.add(buildTracksideFlags(track, obstacles, sampleTerrainHeight));
   root.add(buildFloodlightTowers(track, obstacles, sampleTerrainHeight));
 
-  // 6. Terrain-aligned layered multi-species foliage (~396 trees + shrubs, castShadow = false)
-  root.add(
-    buildMultiSpeciesFoliage(
-      track,
-      obstacles,
-      minX,
-      maxX,
-      minZ,
-      maxZ,
-      sampleTerrainHeight,
-    ),
+  // 6. GLB InstancedMesh multi-species trees, grass tufts, and hillside boulders (all castShadow = false)
+  const foliage = buildGlbEnvironmentFoliage(
+    track,
+    obstacles,
+    { minX, maxX, minZ, maxZ },
+    sampleTerrainHeight,
   );
+  root.add(foliage.group);
 
   // 7. Merged multi-ridge distant horizon hills rings (1 draw call, castShadow = false)
   root.add(buildMergedHorizonHills(centerX, centerZ, maxRadius));
@@ -2355,6 +2037,7 @@ export function buildEnvironmentMesh(track: TrackQuery): THREE.Group {
  * Cleanly dispose all BufferGeometries, Materials, and CanvasTextures inside environment-root.
  */
 export function disposeEnvironmentMesh(group: THREE.Group): void {
+  disposeGlbEnvironmentFoliage(group);
   const geometries = new Set<THREE.BufferGeometry>();
   const materials = new Set<THREE.Material>();
   const textures = new Set<THREE.Texture>();

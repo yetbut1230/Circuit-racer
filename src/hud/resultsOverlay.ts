@@ -1,4 +1,5 @@
 import { formatCredits } from '../progression/index';
+import type { MedalTier } from '../race/index';
 import { CreditsBadgeController } from './creditsBadge';
 import { formatLapTimeMs } from './hudController';
 
@@ -16,6 +17,11 @@ export interface RaceResultsSummary {
   finishReward: number;
   newBestBonus: number;
   driftBonus: number;
+  skillBonus: number;
+  skillActionCount: number;
+  medalTier: MedalTier;
+  medalLabel: string;
+  medalBonus: number;
   totalEarned: number;
 }
 
@@ -48,6 +54,7 @@ export class ResultsOverlay {
   private readonly kickerEl: HTMLSpanElement;
   private readonly carEl: HTMLSpanElement;
   private readonly lapsTagEl: HTMLSpanElement;
+  private readonly medalPillEl: HTMLSpanElement;
   private readonly totalTimeEl: HTMLDivElement;
   private readonly bestLapEl: HTMLDivElement;
   private readonly newBestTagEl: HTMLSpanElement;
@@ -87,7 +94,10 @@ export class ResultsOverlay {
             <div class="results-panel-sub">RACE TELEMETRY &amp; PAYOUT</div>
             <h2 class="results-panel-title">完赛结算 // RACE RESULTS</h2>
           </div>
-          <span class="results-laps-tag" data-results-laps-tag>3 / 3 LAPS</span>
+          <div class="results-head-badges">
+            <span class="results-medal-pill" data-results-medal data-tier="none">完赛</span>
+            <span class="results-laps-tag" data-results-laps-tag>3 / 3 LAPS</span>
+          </div>
         </div>
 
         <div class="results-grid">
@@ -169,6 +179,7 @@ export class ResultsOverlay {
     this.kickerEl = this.root.querySelector('[data-results-kicker]') as HTMLSpanElement;
     this.carEl = this.root.querySelector('[data-results-car]') as HTMLSpanElement;
     this.lapsTagEl = this.root.querySelector('[data-results-laps-tag]') as HTMLSpanElement;
+    this.medalPillEl = this.root.querySelector('[data-results-medal]') as HTMLSpanElement;
     this.totalTimeEl = this.root.querySelector('[data-results-total-time]') as HTMLDivElement;
     this.bestLapEl = this.root.querySelector('[data-results-best-lap]') as HTMLDivElement;
     this.newBestTagEl = this.root.querySelector('[data-results-new-best]') as HTMLSpanElement;
@@ -206,6 +217,8 @@ export class ResultsOverlay {
     this.kickerEl.textContent = `CHECKERED FLAG // ${summary.trackName.toUpperCase()}`;
     this.carEl.textContent = summary.carName;
     this.lapsTagEl.textContent = `${summary.lapTimesMs.length} / ${summary.lapTimesMs.length} LAPS COMPLETED`;
+    this.medalPillEl.setAttribute('data-tier', summary.medalTier);
+    this.medalPillEl.textContent = summary.medalLabel;
     this.totalTimeEl.textContent = formatLapTimeMs(summary.totalTimeMs);
     this.bestLapEl.textContent = formatLapTimeMs(summary.sessionBestLapMs);
     this.newBestTagEl.hidden = !summary.isNewBest;
@@ -243,6 +256,20 @@ export class ResultsOverlay {
         label: '漂移表现奖励',
         sub: 'DRIFT TELEMETRY BONUS',
         amount: summary.driftBonus,
+      });
+    }
+    if (summary.skillBonus > 0) {
+      rewardLines.push({
+        label: '技巧动作奖励',
+        sub: `DRIVING CALLOUTS ×${summary.skillActionCount}`,
+        amount: summary.skillBonus,
+      });
+    }
+    if (summary.medalBonus > 0) {
+      rewardLines.push({
+        label: `${summary.medalLabel}目标达成奖励`,
+        sub: 'TARGET LAP MEDAL',
+        amount: summary.medalBonus,
       });
     }
 

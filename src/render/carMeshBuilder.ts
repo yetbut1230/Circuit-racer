@@ -579,24 +579,102 @@ interface GlbCarRefs {
   flashEmissiveMats: THREE.MeshStandardMaterial[];
 }
 
+function createBackfireTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 64, 128);
+    const flameGrad = ctx.createLinearGradient(0, 128, 0, 0);
+    flameGrad.addColorStop(0.0, 'rgba(130, 228, 255, 0.96)');
+    flameGrad.addColorStop(0.28, 'rgba(255, 224, 110, 0.95)');
+    flameGrad.addColorStop(0.62, 'rgba(255, 146, 36, 0.78)');
+    flameGrad.addColorStop(1.0, 'rgba(255, 84, 18, 0.0)');
+    ctx.fillStyle = flameGrad;
+    ctx.fillRect(0, 0, 64, 128);
+
+    const core = ctx.createRadialGradient(32, 108, 2, 32, 84, 28);
+    core.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+    core.addColorStop(0.45, 'rgba(180, 240, 255, 0.45)');
+    core.addColorStop(1, 'rgba(255, 160, 48, 0)');
+    ctx.fillStyle = core;
+    ctx.fillRect(0, 0, 64, 128);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createHeadlightBeamTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 64, 128);
+    // In ConeGeometry (rotated +X by PI/2 so tip is at z=0, open base at +Z), v=1 is near lamp, v=0 is far end
+    const grad = ctx.createLinearGradient(0, 0, 0, 128);
+    grad.addColorStop(0.0, 'rgba(255, 244, 224, 0.24)');
+    grad.addColorStop(0.35, 'rgba(255, 240, 212, 0.11)');
+    grad.addColorStop(0.75, 'rgba(220, 232, 255, 0.03)');
+    grad.addColorStop(1.0, 'rgba(200, 220, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 128);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createHeadlightGlowTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, 64, 64);
+    const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 31);
+    grad.addColorStop(0.0, 'rgba(255, 250, 238, 0.92)');
+    grad.addColorStop(0.32, 'rgba(255, 242, 214, 0.45)');
+    grad.addColorStop(0.7, 'rgba(215, 232, 255, 0.10)');
+    grad.addColorStop(1.0, 'rgba(200, 224, 255, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 64, 64);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
 function createExhaustFlameRig(): {
   group: THREE.Group;
   leftFlame: THREE.Mesh;
   rightFlame: THREE.Mesh;
   material: THREE.MeshBasicMaterial;
+  geometry: THREE.ConeGeometry;
+  texture: THREE.CanvasTexture | null;
 } {
   const flameGroup = new THREE.Group();
   flameGroup.name = 'exhaust-backfire-flames';
   flameGroup.visible = false;
 
-  const flameGeo = new THREE.ConeGeometry(0.042, 0.30, 10, 1, true);
+  const flameGeo = new THREE.ConeGeometry(0.048, 0.34, 10, 1, true);
   flameGeo.rotateX(-Math.PI / 2);
-  flameGeo.translate(0, 0, -0.15);
+  flameGeo.translate(0, 0, -0.17);
 
+  const texture = createBackfireTexture();
   const material = new THREE.MeshBasicMaterial({
-    color: 0xff9e3d,
+    color: 0xffffff,
+    map: texture,
     transparent: true,
-    opacity: 0.85,
+    opacity: 0.9,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     side: THREE.DoubleSide,
@@ -614,7 +692,7 @@ function createExhaustFlameRig(): {
   rightFlame.receiveShadow = false;
 
   flameGroup.add(leftFlame, rightFlame);
-  return { group: flameGroup, leftFlame, rightFlame, material };
+  return { group: flameGroup, leftFlame, rightFlame, material, geometry: flameGeo, texture };
 }
 
 function disposeMaterialAndTextures(mat: THREE.Material, disposedTextures: Set<THREE.Texture>): void {
@@ -1227,6 +1305,9 @@ function loadAndIntegrateCarGlb(
                 : 0.11;
           exhaustFlames.leftFlame.position.set(exCenter.x + pipeSpread, tipY, tipZ);
           exhaustFlames.rightFlame.position.set(exCenter.x - pipeSpread, tipY, tipZ);
+        } else {
+          exhaustFlames.leftFlame.position.set(0.14, 0.24, scaledBox.min.z - 0.03);
+          exhaustFlames.rightFlame.position.set(-0.14, 0.24, scaledBox.min.z - 0.03);
         }
 
         styleGlbSceneAndCollectRefs(modelRoot, refs, flashTargets, flashSeen);
@@ -1736,6 +1817,85 @@ export function buildCarMesh(): CarVisual {
   };
 
   let desiredVariant = 'glb-992-gt3r';
+  let nightMode = false;
+
+  // Night lighting rig attached to chassisGroup (disabled by default for day tracks)
+  const nightLightGroup = new THREE.Group();
+  nightLightGroup.name = 'car-night-lights';
+  nightLightGroup.visible = false;
+  chassisGroup.add(nightLightGroup);
+
+  const headlightSpot = new THREE.SpotLight(0xfff4e2, 46, 95, 0.54, 0.60, 1.3);
+  headlightSpot.castShadow = false;
+  headlightSpot.position.set(0, 0.62, 2.05);
+  headlightSpot.target.position.set(0, -0.35, 26);
+  nightLightGroup.add(headlightSpot);
+  nightLightGroup.add(headlightSpot.target);
+
+  const beamTexture = createHeadlightBeamTexture();
+  const beamGeo = new THREE.ConeGeometry(0.72, 6.2, 14, 1, true);
+  // Tip at origin, open cone flaring forward along +Z
+  beamGeo.translate(0, -3.1, 0);
+  beamGeo.rotateX(-Math.PI / 2);
+  const beamMat = new THREE.MeshBasicMaterial({
+    color: 0xfff4e2,
+    map: beamTexture,
+    transparent: true,
+    opacity: 0.55,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+
+  const glowTexture = createHeadlightGlowTexture();
+  const glowGeo = new THREE.PlaneGeometry(0.36, 0.24);
+  const glowMat = new THREE.MeshBasicMaterial({
+    color: 0xfff6e6,
+    map: glowTexture,
+    transparent: true,
+    opacity: 0.85,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+
+  for (const side of [1, -1] as const) {
+    const beam = new THREE.Mesh(beamGeo, beamMat);
+    beam.position.set(side * 0.66, 0.56, 2.08);
+    beam.rotation.x = 0.05;
+    beam.castShadow = false;
+    beam.receiveShadow = false;
+    nightLightGroup.add(beam);
+
+    const glow = new THREE.Mesh(glowGeo, glowMat);
+    glow.position.set(side * 0.66, 0.56, 2.08);
+    glow.castShadow = false;
+    glow.receiveShadow = false;
+    nightLightGroup.add(glow);
+  }
+
+  const nightTailFallbackGeo = new THREE.BoxGeometry(1.52, 0.028, 0.045);
+  const nightTailFallbackMat = new THREE.MeshStandardMaterial({
+    color: 0xff1c2d,
+    emissive: new THREE.Color(0xff1124),
+    emissiveIntensity: 2.6,
+    roughness: 0.14,
+    toneMapped: false,
+  });
+  const nightTailFallbackMesh = new THREE.Mesh(nightTailFallbackGeo, nightTailFallbackMat);
+  nightTailFallbackMesh.position.set(0, 0.695, -2.09);
+  nightTailFallbackMesh.castShadow = false;
+  nightTailFallbackMesh.receiveShadow = false;
+  nightTailFallbackMesh.visible = false;
+  nightLightGroup.add(nightTailFallbackMesh);
+
+  const syncNightTailFallback = (): void => {
+    nightTailFallbackMesh.visible =
+      nightMode && (!glbRefs.glbActive || glbRefs.brakeLightMats.length === 0);
+  };
+
   const applyVisualVariant = (): void => {
     const useProcedural = desiredVariant === 'procedural-992-weissach' || !glbRefs.glbLoaded;
     glbRefs.glbActive = !useProcedural;
@@ -1749,6 +1909,7 @@ export function buildCarMesh(): CarVisual {
     for (const mat of glbRefs.frontLightMats) {
       mat.emissive.setHex(isEvo ? 0xffc83b : 0xdcefff);
     }
+    syncNightTailFallback();
   };
 
   // Pre-allocated contact samples, wheel spin state, and zero-GC scratch transform objects
@@ -1773,6 +1934,7 @@ export function buildCarMesh(): CarVisual {
   let prevGear = 1;
   let prevThrottle = 0;
   let backfireRemainingS = 0;
+  let backfireCooldownS = 0;
   let pitch = 0;
   let pitchVel = 0;
   let roll = 0;
@@ -1855,7 +2017,22 @@ export function buildCarMesh(): CarVisual {
     },
     dispose(): void {
       activeLoadToken += 1;
+      headlightSpot.dispose();
       disposeObjectTree(group);
+      exhaustRig.geometry.dispose();
+      exhaustRig.material.dispose();
+      exhaustRig.texture?.dispose();
+    },
+    setNightMode(enabled: boolean): void {
+      nightMode = enabled;
+      nightLightGroup.visible = enabled;
+      syncNightTailFallback();
+      const baseTail = enabled ? 2.6 : 0.72;
+      tailLightMat.emissiveIntensity = baseTail;
+      nightTailFallbackMat.emissiveIntensity = baseTail;
+      for (const mat of glbRefs.brakeLightMats) {
+        mat.emissiveIntensity = baseTail;
+      }
     },
     resetMotion(): void {
       hasPrevState = false;
@@ -1864,6 +2041,7 @@ export function buildCarMesh(): CarVisual {
       prevGear = 1;
       prevThrottle = 0;
       backfireRemainingS = 0;
+      backfireCooldownS = 0;
       exhaustRig.group.visible = false;
       pitch = 0;
       pitchVel = 0;
@@ -1932,10 +2110,15 @@ export function buildCarMesh(): CarVisual {
         targetPitch = clamp(-aLong * 0.0018, -0.036, 0.044);
         targetRoll = clamp(aLat * 0.0020, -0.048, 0.048);
 
+        backfireCooldownS = Math.max(0, backfireCooldownS - safeDt);
         const downshifted = state.gear > 0 && state.gear < prevGear && state.speedMs > 12;
-        const liftOff = prevThrottle > 0.65 && state.throttle < 0.2 && state.rpm > 6200;
-        if (downshifted || liftOff) {
-          backfireRemainingS = 0.14;
+        const heavyBraking =
+          state.brake > 0.72 && state.speedMs > 28 && state.rpm > 4500 && backfireCooldownS <= 0;
+        const liftOff =
+          prevThrottle > 0.65 && state.throttle < 0.2 && state.rpm > 5600 && backfireCooldownS <= 0;
+        if (downshifted || heavyBraking || liftOff) {
+          backfireRemainingS = downshifted ? 0.17 : 0.14;
+          backfireCooldownS = downshifted ? 0.18 : 0.28 + (Math.round(state.rpm) % 17) * 0.01;
         }
       }
       prevVx = state.velocity.x;
@@ -1946,11 +2129,11 @@ export function buildCarMesh(): CarVisual {
 
       if (backfireRemainingS > 0) {
         backfireRemainingS = Math.max(0, backfireRemainingS - safeDt);
-        const flicker = 0.65 + 0.35 * Math.sin(backfireRemainingS * 180);
+        const flicker = 0.72 + 0.28 * Math.sin(backfireRemainingS * 195);
         exhaustRig.group.visible = backfireRemainingS > 0;
-        exhaustRig.material.opacity = 0.85 * flicker;
-        exhaustRig.leftFlame.scale.set(flicker, flicker, 0.6 + 0.7 * flicker);
-        exhaustRig.rightFlame.scale.set(flicker, flicker, 0.6 + 0.7 * flicker);
+        exhaustRig.material.opacity = 0.92 * flicker;
+        exhaustRig.leftFlame.scale.set(flicker, flicker, 0.7 + 0.85 * flicker);
+        exhaustRig.rightFlame.scale.set(flicker, flicker, 0.7 + 0.85 * flicker);
       } else if (exhaustRig.group.visible) {
         exhaustRig.group.visible = false;
       }
@@ -1984,9 +2167,11 @@ export function buildCarMesh(): CarVisual {
       }
 
       // Taillight bar / rear brake lights flare brightly under braking
-      const targetTailIntensity = 0.72 + brakeLevel * 7.0;
+      const targetTailIntensity =
+        (nightMode ? 2.6 : 0.72) + brakeLevel * (nightMode ? 7.2 : 7.0);
       tailLightMat.emissiveIntensity +=
         (targetTailIntensity - tailLightMat.emissiveIntensity) * Math.min(1, safeDt * 22);
+      nightTailFallbackMat.emissiveIntensity = tailLightMat.emissiveIntensity;
       for (const mat of glbRefs.brakeLightMats) {
         mat.emissiveIntensity = tailLightMat.emissiveIntensity;
       }
@@ -2063,7 +2248,7 @@ export function buildCarMesh(): CarVisual {
         const wz = state.position.z - coords.x * sinYaw + coords.z * cosYaw;
 
         const sample = contacts[i];
-        sample.worldPos.set(wx, 0, wz);
+        sample.worldPos.set(wx, state.position.y, wz);
         sample.surface = ws.surface;
         sample.slipRatio = ws.slipRatio;
         sample.slipAngleRad = ws.slipAngleRad;

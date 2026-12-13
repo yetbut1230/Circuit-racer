@@ -2,6 +2,14 @@ import { wrapArcLength, type Vec3 } from './math';
 
 export type SurfaceType = 'asphalt' | 'kerb' | 'grass' | 'gravel';
 
+export type TrackTheme = 'day-gp' | 'tokyo-night';
+
+export interface TunnelZone {
+  readonly startS: number;
+  readonly endS: number;
+  readonly height?: number;
+}
+
 export interface SurfaceSample {
   surface: SurfaceType;
   gripMultiplier: number;
@@ -64,6 +72,8 @@ export interface GravelZone {
 export interface TrackDefinition {
   id: string;
   name: string;
+  displayNameZh?: string;
+  theme?: TrackTheme;
   totalLength: number;
   defaultHalfWidth: number;
   sectorSplits: readonly number[];
@@ -75,6 +85,7 @@ export interface TrackDefinition {
   };
   kerbZones: readonly KerbZone[];
   gravelZones?: readonly GravelZone[];
+  tunnelZones?: readonly TunnelZone[];
   barrierOffset?: number;
   brakeBoards: readonly BrakeBoardPose[];
   racingLine: readonly RacingLinePoint[];

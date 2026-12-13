@@ -25,4 +25,15 @@ export {
   type LapStepResult,
   type LapTrackerOptions,
 } from './lapTracker';
+export {
+  GP_CIRCUIT_01_MEDALS,
+  evaluateMedal,
+  getNextTargetMedal,
+  getTrackMedalTargets,
+  type MedalEvaluation,
+  type MedalTier,
+  type MedalTierConfig,
+  type NextTargetMedalInfo,
+  type TrackMedalTargets,
+} from './lapTargets';
 export { createRaceEngine, type RaceEngineOptions } from './raceEngine';

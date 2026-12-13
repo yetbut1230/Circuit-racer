@@ -42,6 +42,8 @@ export class CameraRig {
   private initialized = false;
   private lookAheadSide = 0;
   private chaseHeading = 0;
+  private currentFov = 55;
+  private driftSwingYaw = 0;
   private shakeTime = 0;
   private lastMode: CameraMode = 'chase';
   private lastGameMode: GameMode = 'menu';
@@ -133,6 +135,8 @@ export class CameraRig {
     );
     this.lookAheadSide = 0;
     this.chaseHeading = vehicle.yaw;
+    this.currentFov = 55;
+    this.driftSwingYaw = 0;
     this.shakeTime = 0;
     this.resetOrbit();
     this.initialized = true;
@@ -145,6 +149,7 @@ export class CameraRig {
     dt: number,
     orbitLocked = false,
     gameMode: GameMode = 'racing',
+    cameraShakeEnabled = true,
   ): void {
     const safeDt = clamp(dt, 1 / 240, 0.05);
 
@@ -297,46 +302,68 @@ export class CameraRig {
     const speedShakeGain = clamp(vehicle.speedMs / 18, 0, 1);
     const kerbAmp = (kerbWheels * 0.25) * speedShakeGain * 0.022;
     const gravelAmp = (gravelWheels * 0.25) * speedShakeGain * 0.042;
-    const aeroVibAmp = Math.max(0, speedRatio - 0.45) * 0.011;
-    const totalShake = kerbAmp + gravelAmp + aeroVibAmp;
+    const highSpeedVibAmp = clamp((vehicle.speedMs - 33) / 36, 0, 1) * 0.013;
+    const totalShake = cameraShakeEnabled ? kerbAmp + gravelAmp + highSpeedVibAmp : 0;
 
     const modeShakeScale = mode === 'chase' ? 1.0 : 0.65;
     const shakeY =
-      (Math.sin(this.shakeTime * 54.0) * 0.6 + Math.cos(this.shakeTime * 87.0) * 0.4) *
-      totalShake *
-      modeShakeScale;
+      totalShake > 0
+        ? (Math.sin(this.shakeTime * 54.0) * 0.6 + Math.cos(this.shakeTime * 87.0) * 0.4) *
+          totalShake *
+          modeShakeScale
+        : 0;
     const shakeX =
-      (Math.cos(this.shakeTime * 43.0) * 0.55 + Math.sin(this.shakeTime * 69.0) * 0.45) *
-      totalShake *
-      0.7 *
-      modeShakeScale;
+      totalShake > 0
+        ? (Math.cos(this.shakeTime * 43.0) * 0.55 + Math.sin(this.shakeTime * 69.0) * 0.45) *
+          totalShake *
+          0.7 *
+          modeShakeScale
+        : 0;
 
     if (mode === 'chase') {
       // Blend trailing chase heading toward velocity vector during drifts while framing rear quarter
       const driftIntensity = clamp(vehicle.driftIntensity ?? 0, 0, 1);
       const driftAngle = clamp(vehicle.driftAngleRad ?? 0, -0.8, 0.8);
+      const driftStage = vehicle.driftStage ?? 'none';
+      const isActiveDrift = (driftStage === 'safe' || driftStage === 'high_risk') && vehicle.speedMs > 8;
       let targetHeading = vehicle.yaw;
+      let targetDriftSwing = 0;
+
       if (vehicle.speedMs > 2.0 && driftIntensity > 0.001) {
         const velYaw = Math.atan2(vehicle.velocity.x, vehicle.velocity.z);
         const angleDiff = normalizeAngle(velYaw - vehicle.yaw);
-        targetHeading = normalizeAngle(vehicle.yaw + angleDiff * (driftIntensity * 0.72));
+        targetHeading = normalizeAngle(vehicle.yaw + angleDiff * (driftIntensity * 0.68));
+        if (isActiveDrift && !this.orbitActive) {
+          const swingMag = THREE.MathUtils.degToRad(
+            driftStage === 'high_risk'
+              ? 6.5 + driftIntensity * 3.2
+              : 4.0 + driftIntensity * 2.5,
+          );
+          const sign =
+            Math.abs(angleDiff) > 0.02 ? Math.sign(angleDiff) : (vehicle.driftDir ?? 0);
+          targetDriftSwing = sign * swingMag;
+        }
       }
       const headingAlpha = 1 - Math.exp(-8.5 * safeDt);
       this.chaseHeading = normalizeAngle(
         this.chaseHeading + normalizeAngle(targetHeading - this.chaseHeading) * headingAlpha,
       );
 
-      const chaseFwd = forwardFromYaw(this.chaseHeading);
-      const chaseRight = rightFromYaw(this.chaseHeading);
+      const swingRate = targetDriftSwing !== 0 ? 4.8 : 3.6;
+      this.driftSwingYaw += (targetDriftSwing - this.driftSwingYaw) * (1 - Math.exp(-swingRate * safeDt));
+
+      const camHeading = normalizeAngle(this.chaseHeading + (this.orbitActive ? 0 : this.driftSwingYaw));
+      const chaseFwd = forwardFromYaw(camHeading);
+      const chaseRight = rightFromYaw(camHeading);
 
       // Smooth corner look-ahead: yawRate < 0 (right turn) or steer > 0 shifts look target right
       const targetLookSide = clamp((-vehicle.yawRate * 0.85 + vehicle.steer * 0.65) * speedShakeGain, -1.55, 1.55);
       const sideAlpha = 1 - Math.exp(-6.5 * safeDt);
       this.lookAheadSide += (targetLookSide - this.lookAheadSide) * sideAlpha;
 
-      const driftLateralLag = driftAngle * driftIntensity * 0.6;
-      const dist = 5.45 + speedRatio * 0.75 + driftIntensity * 0.25;
-      const height = 2.02 + speedRatio * 0.22;
+      const driftLateralLag = driftAngle * driftIntensity * 0.55;
+      const dist = 5.45 + speedRatio * 0.72 + driftIntensity * 0.25;
+      const height = 2.02 + speedRatio * 0.2;
       this.targetPos.set(
         vehicle.position.x - chaseFwd.x * dist + chaseRight.x * (-this.lookAheadSide * 0.22 + driftLateralLag),
         vehicle.position.y + height,
@@ -388,9 +415,11 @@ export class CameraRig {
       );
       camera.lookAt(this.currentLook);
 
-      const targetFov = 58 + speedRatio * 14;
-      if (Math.abs(camera.fov - targetFov) > 0.05) {
-        camera.fov = targetFov;
+      const speedFovRatio = clamp(vehicle.speedMs / (230 / 3.6), 0, 1);
+      const targetFov = 55 + speedFovRatio * 17;
+      this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-5.5 * safeDt));
+      if (Math.abs(camera.fov - this.currentFov) > 0.02) {
+        camera.fov = this.currentFov;
         camera.updateProjectionMatrix();
       }
       return;

@@ -16,6 +16,22 @@ import {
 import { LapTracker, type LapStepResult } from './lapTracker';
 import { evaluateTrackLimits, type TrackLimitOptions } from './trackLimits';
 
+function getBestSectorsStorageKey(trackId: string): string {
+  return `circuit-racer:best-sectors:${trackId}:v1`;
+}
+
+function loadBestSectors(storage: StorageAdapter, trackId: string): (number | null)[] | null {
+  try {
+    const raw = storage.getItem(getBestSectorsStorageKey(trackId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length !== 3) return null;
+    return parsed.map((v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null));
+  } catch {
+    return null;
+  }
+}
+
 export interface RaceEngineOptions {
   totalLaps?: number;
   countdownSeconds?: number;
@@ -90,6 +106,17 @@ class StandardRaceEngine implements RaceEngine {
       this.ghostRecorder.record(vehicle, stepResult.currentLapTimeMs / 1000);
     }
 
+    if (stepResult.sectorPbUpdated && this.storage) {
+      try {
+        this.storage.setItem(
+          getBestSectorsStorageKey(track.definition.id),
+          JSON.stringify(stepResult.bestSectorTimesMs),
+        );
+      } catch {
+        // Ignore storage errors
+      }
+    }
+
     if (stepResult.lapCompleted) {
       if (stepResult.isNewBestLap && stepResult.completedLapTimeMs !== null) {
         const replay = this.ghostRecorder.finalizeLap(
@@ -124,14 +151,22 @@ class StandardRaceEngine implements RaceEngine {
   private ensureGhostLoaded(trackId: string): void {
     if (this.loadedTrackId === trackId) return;
     this.loadedTrackId = trackId;
+    this.bestGhost = null;
+    this.ghostCursor.timeIndex = 0;
+    this.ghostCursor.arcIndex = 0;
+    this.lapTracker.setBestLapTimeMs(null);
+    this.lapTracker.setBestSectorTimesMs([null, null, null]);
     if (!this.storage) return;
 
     const loaded = loadGhostReplay(this.storage, trackId);
     if (loaded) {
       this.bestGhost = loaded;
-      this.ghostCursor.timeIndex = 0;
-      this.ghostCursor.arcIndex = 0;
       this.lapTracker.setBestLapTimeMs(loaded.lapTimeMs);
+    }
+
+    const loadedSectors = loadBestSectors(this.storage, trackId);
+    if (loadedSectors) {
+      this.lapTracker.setBestSectorTimesMs(loadedSectors);
     }
   }
 
@@ -152,6 +187,8 @@ class StandardRaceEngine implements RaceEngine {
       lapTimesMs: stepResult.lapTimesMs,
       currentSector: stepResult.currentSector,
       sectorTimesMs: stepResult.sectorTimesMs,
+      bestSectorTimesMs: stepResult.bestSectorTimesMs,
+      lastSectorEvent: stepResult.lastSectorEvent,
       lapValid: stepResult.lapValid,
       offTrackWarningActive: this.offTrackWarningActive,
       ghostSample,

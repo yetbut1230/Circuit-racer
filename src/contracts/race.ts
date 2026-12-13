@@ -4,6 +4,16 @@ import type { VehicleState } from './vehicle';
 
 export type RacePhase = 'countdown' | 'running' | 'finished';
 
+export type SectorSplitStatus = 'purple' | 'green' | 'yellow';
+
+export interface SectorSplitEvent {
+  seq: number;
+  sector: 1 | 2 | 3;
+  timeMs: number;
+  deltaMs: number | null;
+  status: SectorSplitStatus;
+}
+
 export interface GhostFrame {
   timeS: number;
   position: Vec3;
@@ -37,6 +47,8 @@ export interface RaceSessionState {
   lapTimesMs: readonly number[];
   currentSector: number;
   sectorTimesMs: readonly (number | null)[];
+  bestSectorTimesMs?: readonly (number | null)[];
+  lastSectorEvent?: SectorSplitEvent | null;
   lapValid: boolean;
   offTrackWarningActive: boolean;
   ghostSample: GhostFrame | null;

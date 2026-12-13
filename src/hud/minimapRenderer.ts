@@ -1,17 +1,40 @@
-import type { GhostFrame, TrackQuery, Vec3 } from '../contracts/index';
+import { wrapArcLength, type GhostFrame, type TrackQuery, type Vec3 } from '../contracts/index';
 
 interface Point2D {
   x: number;
   y: number;
 }
 
+export type CornerSeverity = 'gentle' | 'medium' | 'sharp' | 'hairpin';
+
+interface CornerArc {
+  startS: number;
+  endS: number;
+  startIdx: number;
+  endIdx: number;
+  direction: 'left' | 'right';
+  severity: CornerSeverity;
+}
+
+export interface UpcomingCornerAlert {
+  direction: 'left' | 'right';
+  severity: CornerSeverity;
+  distanceM: number;
+  inCorner: boolean;
+}
+
+const MIN_CORNER_CURVATURE = 0.0095;
+const CORNER_WARN_RANGE_M = 120;
+
 export class MinimapRenderer {
   public readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D | null;
   private readonly trackLayer: HTMLCanvasElement | null = null;
   private readonly points: Point2D[] = [];
+  private readonly corners: CornerArc[] = [];
   private readonly startLineA: Point2D;
   private readonly startLineB: Point2D;
+  private readonly totalLength: number;
   private readonly size = 152;
   private readonly pad = 14;
   private scale = 1;
@@ -35,17 +58,21 @@ export class MinimapRenderer {
     }
 
     const total = track.definition.totalLength;
+    this.totalLength = total;
     const samples = 220;
+    const stepS = total / samples;
     const raw: Vec3[] = [];
+    const curvatures = new Float32Array(samples);
     let minX = Infinity;
     let maxX = -Infinity;
     let minZ = Infinity;
     let maxZ = -Infinity;
 
     for (let i = 0; i < samples; i++) {
-      const s = (i / samples) * total;
+      const s = i * stepS;
       const c = track.sampleCenterline(s);
       raw.push(c.position);
+      curvatures[i] = c.curvature;
       if (c.position.x < minX) minX = c.position.x;
       if (c.position.x > maxX) maxX = c.position.x;
       if (c.position.z < minZ) minZ = c.position.z;
@@ -64,6 +91,8 @@ export class MinimapRenderer {
     for (const p of raw) {
       this.points.push(this.project(p.x, p.z));
     }
+
+    this.buildCornerArcs(curvatures, samples, stepS);
 
     const start = track.sampleCenterline(0);
     const half = start.halfWidth * 1.4;
@@ -89,8 +118,139 @@ export class MinimapRenderer {
     }
   }
 
+  private buildCornerArcs(curvatures: Float32Array, samples: number, stepS: number): void {
+    interface RawSegment {
+      startIdx: number;
+      endIdx: number;
+      peakCurvature: number;
+    }
+
+    const segments: RawSegment[] = [];
+    let inCorner = false;
+    let startIdx = 0;
+    let peakCurvature = 0;
+
+    for (let i = 0; i < samples; i++) {
+      const k = curvatures[i];
+      if (Math.abs(k) >= MIN_CORNER_CURVATURE) {
+        if (!inCorner) {
+          inCorner = true;
+          startIdx = i;
+          peakCurvature = k;
+        } else if (Math.abs(k) > Math.abs(peakCurvature)) {
+          peakCurvature = k;
+        }
+      } else if (inCorner) {
+        segments.push({ startIdx, endIdx: i, peakCurvature });
+        inCorner = false;
+      }
+    }
+    if (inCorner) {
+      segments.push({ startIdx, endIdx: samples - 1, peakCurvature });
+    }
+
+    const mergeGapIdx = Math.ceil(24 / Math.max(1, stepS));
+    const merged: RawSegment[] = [];
+    for (const seg of segments) {
+      const prev = merged[merged.length - 1];
+      if (
+        prev &&
+        Math.sign(prev.peakCurvature) === Math.sign(seg.peakCurvature) &&
+        seg.startIdx - prev.endIdx <= mergeGapIdx
+      ) {
+        prev.endIdx = seg.endIdx;
+        if (Math.abs(seg.peakCurvature) > Math.abs(prev.peakCurvature)) {
+          prev.peakCurvature = seg.peakCurvature;
+        }
+      } else {
+        merged.push({ ...seg });
+      }
+    }
+
+    for (const seg of merged) {
+      const arcLen = Math.max(stepS, (seg.endIdx - seg.startIdx) * stepS);
+      const absPeak = Math.abs(seg.peakCurvature);
+      if (arcLen < 10 && absPeak < 0.015) continue;
+
+      const padStart = (seg.startIdx - 1 + samples) % samples;
+      const padEnd = (seg.endIdx + 1) % samples;
+
+      let severity: CornerSeverity;
+      if (absPeak >= 0.029 || (arcLen >= 85 && absPeak >= 0.022)) {
+        severity = 'hairpin';
+      } else if (absPeak >= 0.0215) {
+        severity = 'sharp';
+      } else if (absPeak >= 0.0145) {
+        severity = 'medium';
+      } else {
+        severity = 'gentle';
+      }
+
+      this.corners.push({
+        startS: seg.startIdx * stepS,
+        endS: seg.endIdx * stepS,
+        startIdx: padStart,
+        endIdx: padEnd,
+        direction: seg.peakCurvature > 0 ? 'right' : 'left',
+        severity,
+      });
+    }
+  }
+
+  private findUpcomingCorner(playerS: number): { corner: CornerArc; inCorner: boolean; distM: number } | null {
+    const wrappedS = wrapArcLength(playerS, this.totalLength);
+    let bestUpcoming: { corner: CornerArc; inCorner: boolean; distM: number } | null = null;
+
+    for (let i = 0; i < this.corners.length; i++) {
+      const c = this.corners[i];
+      if (wrappedS >= c.startS && wrappedS <= c.endS) {
+        return { corner: c, inCorner: true, distM: 0 };
+      }
+      let dist = c.startS - wrappedS;
+      if (dist < 0) dist += this.totalLength;
+      if (dist > 0 && dist <= CORNER_WARN_RANGE_M) {
+        if (!bestUpcoming || dist < bestUpcoming.distM) {
+          bestUpcoming = { corner: c, inCorner: false, distM: dist };
+        }
+      }
+    }
+
+    return bestUpcoming;
+  }
+
+  private drawHighlightedCorner(ctx: CanvasRenderingContext2D, corner: CornerArc): void {
+    const count = this.points.length;
+    const strokeHex =
+      corner.severity === 'hairpin' || corner.severity === 'sharp'
+        ? '#ff2e43'
+        : corner.severity === 'medium'
+          ? '#f97316'
+          : '#eab308';
+
+    ctx.save();
+    ctx.beginPath();
+    let idx = corner.startIdx;
+    ctx.moveTo(this.points[idx].x, this.points[idx].y);
+    let guard = 0;
+    while (idx !== corner.endIdx && guard < count) {
+      idx = (idx + 1) % count;
+      ctx.lineTo(this.points[idx].x, this.points[idx].y);
+      guard++;
+    }
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.lineWidth = 6.2;
+    ctx.strokeStyle = 'rgba(20, 6, 10, 0.72)';
+    ctx.stroke();
+
+    ctx.lineWidth = 3.8;
+    ctx.strokeStyle = strokeHex;
+    ctx.stroke();
+    ctx.restore();
+  }
+
   private drawStaticTrack(ctx: CanvasRenderingContext2D): void {
-    // Borderless track outline: dark contrast halo + subtle ice glow + crisp white core
+    // Borderless track outline: dark contrast halo + crisp white core
     ctx.beginPath();
     ctx.moveTo(this.points[0].x, this.points[0].y);
     for (let i = 1; i < this.points.length; i++) {
@@ -135,9 +295,14 @@ export class MinimapRenderer {
     };
   }
 
-  public render(playerPos: Vec3, playerYaw: number, ghost: GhostFrame | null): void {
+  public render(
+    playerPos: Vec3,
+    playerYaw: number,
+    ghost: GhostFrame | null,
+    playerS?: number,
+  ): UpcomingCornerAlert | null {
     const ctx = this.ctx;
-    if (!ctx || this.points.length < 2) return;
+    if (!ctx || this.points.length < 2) return null;
 
     ctx.clearRect(0, 0, this.size, this.size);
 
@@ -145,6 +310,22 @@ export class MinimapRenderer {
       ctx.drawImage(this.trackLayer, 0, 0, this.size, this.size);
     } else {
       this.drawStaticTrack(ctx);
+    }
+
+    let alert: UpcomingCornerAlert | null = null;
+    if (typeof playerS === 'number' && this.corners.length > 0) {
+      const match = this.findUpcomingCorner(playerS);
+      if (match) {
+        this.drawHighlightedCorner(ctx, match.corner);
+        alert = {
+          direction: match.corner.direction,
+          severity: match.corner.severity,
+          distanceM: match.inCorner
+            ? 0
+            : Math.max(10, Math.round(match.distM / 10) * 10),
+          inCorner: match.inCorner,
+        };
+      }
     }
 
     // Ghost / opponent low-saturation marker
@@ -178,5 +359,7 @@ export class MinimapRenderer {
     ctx.strokeStyle = '#ffffff';
     ctx.stroke();
     ctx.restore();
+
+    return alert;
   }
 }

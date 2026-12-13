@@ -2457,8 +2457,39 @@ export function buildTrackMesh(track: TrackQuery): TrackVisual {
     }
   };
 
+  const dispose = (): void => {
+    const geometries = new Set<THREE.BufferGeometry>();
+    const materials = new Set<THREE.Material>();
+    const textures = new Set<THREE.Texture>();
+
+    root.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      if (mesh.geometry) geometries.add(mesh.geometry);
+      const matList = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const mat of matList) {
+        if (!mat) continue;
+        materials.add(mat);
+        const std = mat as THREE.MeshStandardMaterial;
+        if (std.map) textures.add(std.map);
+        if (std.normalMap) textures.add(std.normalMap);
+        if (std.roughnessMap) textures.add(std.roughnessMap);
+        if (std.metalnessMap) textures.add(std.metalnessMap);
+        if (std.alphaMap) textures.add(std.alphaMap);
+        if (std.emissiveMap) textures.add(std.emissiveMap);
+        if (std.aoMap) textures.add(std.aoMap);
+        if (std.bumpMap) textures.add(std.bumpMap);
+      }
+    });
+
+    for (const tex of textures) tex.dispose();
+    for (const mat of materials) mat.dispose();
+    for (const geo of geometries) geo.dispose();
+  };
+
   return {
     group: root,
     setCountdownLights,
+    dispose,
   };
 }

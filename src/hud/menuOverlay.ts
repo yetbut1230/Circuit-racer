@@ -1,10 +1,13 @@
 import { formatCredits, type CarCatalogEntry } from '../progression/index';
+import { TRACK_REGISTRY, type TrackCatalogEntry, type TrackId } from '../track';
+import { formatLapTimeMs } from './hudController';
 
 export interface MenuOverlayOptions {
   container: HTMLElement;
   onStartRace: () => void;
   onOpenGarage: () => void;
   onOpenSettings: () => void;
+  onSelectTrack: (trackId: TrackId) => void;
 }
 
 const ICON_PLAY =
@@ -20,11 +23,35 @@ export class MenuOverlay {
   private readonly activeCarNameEl: HTMLSpanElement;
   private readonly activeCarLayoutEl: HTMLSpanElement;
   private readonly activeCarSpecEl: HTMLSpanElement;
+  private readonly trackFooterPillEl: HTMLSpanElement;
+  private readonly trackFooterMetaEl: HTMLSpanElement;
+  private readonly trackCards = new Map<
+    TrackId,
+    { btn: HTMLButtonElement; bestEl: HTMLSpanElement; entry: TrackCatalogEntry }
+  >();
   private readonly cleanup: Array<() => void> = [];
 
   constructor(private readonly options: MenuOverlayOptions) {
     this.root = document.createElement('div');
     this.root.className = 'menu-overlay';
+    const trackCardsHtml = TRACK_REGISTRY.map(
+      (entry) => `
+        <button
+          type="button"
+          class="menu-track-card${entry.isNight ? ' is-night' : ''}"
+          data-track-id="${entry.id}"
+          aria-pressed="false"
+        >
+          <div class="menu-track-card-top">
+            <span class="menu-track-badge">${entry.styleTag}</span>
+            <span class="menu-track-len">${entry.lengthKm.toFixed(2)} KM</span>
+          </div>
+          <span class="menu-track-name">${entry.nameZh}</span>
+          <span class="menu-track-best" data-track-best="${entry.id}">BEST --:--.---</span>
+        </button>
+      `,
+    ).join('');
+
     this.root.innerHTML = `
       <div class="menu-scrim" aria-hidden="true"></div>
 
@@ -55,6 +82,16 @@ export class MenuOverlay {
           <span class="menu-active-spec" data-menu-car-spec>565 PS · 1,180 KG · 296 KM/H</span>
         </div>
 
+        <div class="menu-track-selector" role="group" aria-label="Select Circuit">
+          <div class="menu-track-selector-head">
+            <span class="menu-active-label">CIRCUIT SELECTION</span>
+            <span class="menu-track-selector-sub">选择赛道</span>
+          </div>
+          <div class="menu-track-grid">
+            ${trackCardsHtml}
+          </div>
+        </div>
+
         <nav class="menu-actions" aria-label="Main Menu">
           <button type="button" class="menu-btn is-primary" data-menu-start>
             <span class="menu-btn-icon">${ICON_PLAY}</span>
@@ -82,8 +119,8 @@ export class MenuOverlay {
         </nav>
 
         <div class="menu-track-footer">
-          <span class="menu-track-pill">GP CIRCUIT 01</span>
-          <span class="menu-track-meta">1.80 KM · 3 LAPS · LIVE GHOST</span>
+          <span class="menu-track-pill" data-menu-track-pill>GP CIRCUIT 01</span>
+          <span class="menu-track-meta" data-menu-track-meta>1.82 KM · 3 LAPS · LIVE GHOST</span>
         </div>
       </div>
     `;
@@ -92,6 +129,21 @@ export class MenuOverlay {
     this.activeCarNameEl = this.root.querySelector('[data-menu-car-name]') as HTMLSpanElement;
     this.activeCarLayoutEl = this.root.querySelector('[data-menu-car-layout]') as HTMLSpanElement;
     this.activeCarSpecEl = this.root.querySelector('[data-menu-car-spec]') as HTMLSpanElement;
+    this.trackFooterPillEl = this.root.querySelector('[data-menu-track-pill]') as HTMLSpanElement;
+    this.trackFooterMetaEl = this.root.querySelector('[data-menu-track-meta]') as HTMLSpanElement;
+
+    for (const entry of TRACK_REGISTRY) {
+      const btn = this.root.querySelector(`[data-track-id="${entry.id}"]`) as HTMLButtonElement | null;
+      const bestEl = this.root.querySelector(`[data-track-best="${entry.id}"]`) as HTMLSpanElement | null;
+      if (!btn || !bestEl) continue;
+      this.trackCards.set(entry.id, { btn, bestEl, entry });
+      const handler = () => {
+        btn.blur();
+        this.options.onSelectTrack(entry.id);
+      };
+      btn.addEventListener('click', handler);
+      this.cleanup.push(() => btn.removeEventListener('click', handler));
+    }
 
     const bind = (selector: string, fn: () => void) => {
       const btn = this.root.querySelector(selector) as HTMLButtonElement;
@@ -114,11 +166,30 @@ export class MenuOverlay {
     this.root.style.display = visible ? 'flex' : 'none';
   }
 
-  public sync(credits: number, activeCar: CarCatalogEntry): void {
+  public sync(
+    credits: number,
+    activeCar: CarCatalogEntry,
+    activeTrackId: TrackId,
+    bestLapsByTrack: Partial<Record<TrackId, number | null>>,
+  ): void {
     this.creditsValueEl.textContent = formatCredits(credits);
     this.activeCarNameEl.textContent = activeCar.name;
     this.activeCarLayoutEl.textContent = activeCar.layoutBadge;
     this.activeCarSpecEl.textContent = `${activeCar.stats.powerPs} PS · ${activeCar.stats.weightKg.toLocaleString('en-US')} KG · ${activeCar.stats.topSpeedKmh} KM/H`;
+
+    for (const [trackId, card] of this.trackCards) {
+      const isActive = trackId === activeTrackId;
+      card.btn.classList.toggle('is-active', isActive);
+      card.btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+      const bestMs = bestLapsByTrack[trackId] ?? null;
+      card.bestEl.textContent = `BEST ${formatLapTimeMs(bestMs)}`;
+    }
+
+    const activeEntry = this.trackCards.get(activeTrackId)?.entry ?? TRACK_REGISTRY[0];
+    if (activeEntry) {
+      this.trackFooterPillEl.textContent = activeEntry.name.toUpperCase();
+      this.trackFooterMetaEl.textContent = `${activeEntry.lengthKm.toFixed(2)} KM · 3 LAPS · LIVE GHOST`;
+    }
   }
 
   public destroy(): void {

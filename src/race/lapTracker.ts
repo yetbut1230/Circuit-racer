@@ -1,5 +1,5 @@
 import { wrapArcLength } from '../contracts/math';
-import type { GhostFrame, RacePhase } from '../contracts/race';
+import type { GhostFrame, RacePhase, SectorSplitEvent, SectorSplitStatus } from '../contracts/race';
 import type { TrackQuery } from '../contracts/track';
 import type { VehicleState } from '../contracts/vehicle';
 import {
@@ -26,6 +26,9 @@ export interface LapStepResult {
   lapTimesMs: readonly number[];
   currentSector: number;
   sectorTimesMs: readonly (number | null)[];
+  bestSectorTimesMs: readonly (number | null)[];
+  lastSectorEvent: SectorSplitEvent | null;
+  sectorPbUpdated: boolean;
   lapValid: boolean;
   lapCompleted: boolean;
   completedLapTimeMs: number | null;
@@ -90,6 +93,10 @@ export class LapTracker {
   private lapTimesMs: number[] = [];
   private currentSector = 1;
   private sectorTimesMs: (number | null)[] = [null, null, null];
+  private personalBestSectorTimesMs: (number | null)[] = [null, null, null];
+  private sessionBestSectorTimesMs: (number | null)[] = [null, null, null];
+  private sectorEventSeq = 0;
+  private lastSectorEvent: SectorSplitEvent | null = null;
   private lapValid = true;
 
   private prevS: number | null = null;
@@ -108,7 +115,51 @@ export class LapTracker {
   }
 
   setBestLapTimeMs(bestLapTimeMs: number | null): void {
-    this.bestLapTimeMs = bestLapTimeMs;
+    this.bestLapTimeMs =
+      bestLapTimeMs !== null && Number.isFinite(bestLapTimeMs) && bestLapTimeMs > 0
+        ? bestLapTimeMs
+        : null;
+  }
+
+  setBestSectorTimesMs(bestSectors: readonly (number | null)[]): void {
+    for (let i = 0; i < 3; i++) {
+      const val = bestSectors[i];
+      this.personalBestSectorTimesMs[i] =
+        typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : null;
+    }
+  }
+
+  private recordSectorCompletion(sectorIndex: 0 | 1 | 2, sectorTimeMs: number): boolean {
+    this.sectorTimesMs[sectorIndex] = sectorTimeMs;
+    const prevPB = this.personalBestSectorTimesMs[sectorIndex];
+    const prevSession = this.sessionBestSectorTimesMs[sectorIndex];
+    const deltaMs = prevPB !== null ? sectorTimeMs - prevPB : null;
+
+    let status: SectorSplitStatus;
+    let pbUpdated = false;
+    if (this.lapValid && (prevPB === null || sectorTimeMs < prevPB)) {
+      status = 'purple';
+      this.personalBestSectorTimesMs[sectorIndex] = sectorTimeMs;
+      pbUpdated = true;
+    } else if (prevSession === null || sectorTimeMs <= prevSession) {
+      status = 'green';
+    } else {
+      status = 'yellow';
+    }
+
+    if (prevSession === null || sectorTimeMs < prevSession) {
+      this.sessionBestSectorTimesMs[sectorIndex] = sectorTimeMs;
+    }
+
+    this.sectorEventSeq += 1;
+    this.lastSectorEvent = {
+      seq: this.sectorEventSeq,
+      sector: (sectorIndex + 1) as 1 | 2 | 3,
+      timeMs: sectorTimeMs,
+      deltaMs,
+      status,
+    };
+    return pbUpdated;
   }
 
   invalidateLap(): void {
@@ -133,6 +184,11 @@ export class LapTracker {
     this.lapTimesMs = [];
     this.currentSector = 1;
     this.sectorTimesMs = [null, null, null];
+    this.sessionBestSectorTimesMs = [null, null, null];
+    this.lastSectorEvent = null;
+    if (!preserveBestLap) {
+      this.personalBestSectorTimesMs = [null, null, null];
+    }
     this.lapValid = true;
     this.prevS = null;
     this.lapProgressS = 0;
@@ -153,6 +209,7 @@ export class LapTracker {
     let completedLapTimeMs: number | null = null;
     let completedLapValid = false;
     let isNewBestLap = false;
+    let sectorPbUpdated = false;
 
     if (this.phase === 'countdown') {
       this.prevS = currentS;
@@ -169,11 +226,11 @@ export class LapTracker {
         );
       }
 
-      return this.buildResult(currentS, null, false, null, false, false);
+      return this.buildResult(currentS, null, false, null, false, false, false);
     }
 
     if (this.phase === 'finished') {
-      return this.buildResult(currentS, null, false, null, false, false);
+      return this.buildResult(currentS, null, false, null, false, false, false);
     }
 
     // Running phase
@@ -201,7 +258,9 @@ export class LapTracker {
         currentS >= s1End &&
         this.lapProgressS >= s1End * 0.5
       ) {
-        this.sectorTimesMs[0] = this.currentLapTimeMs;
+        if (this.recordSectorCompletion(0, this.currentLapTimeMs)) {
+          sectorPbUpdated = true;
+        }
         this.currentSector = 2;
       } else if (
         this.currentSector === 2 &&
@@ -209,7 +268,9 @@ export class LapTracker {
         currentS >= s2End &&
         this.lapProgressS >= s2End * 0.5
       ) {
-        this.sectorTimesMs[1] = this.currentLapTimeMs - (this.sectorTimesMs[0] ?? 0);
+        if (this.recordSectorCompletion(1, this.currentLapTimeMs - (this.sectorTimesMs[0] ?? 0))) {
+          sectorPbUpdated = true;
+        }
         this.currentSector = 3;
       }
 
@@ -221,10 +282,13 @@ export class LapTracker {
         this.currentSector === 3 &&
         this.lapProgressS >= totalLength * 0.5
       ) {
-        this.sectorTimesMs[2] =
+        const s3Time =
           this.currentLapTimeMs -
           (this.sectorTimesMs[0] ?? 0) -
           (this.sectorTimesMs[1] ?? 0);
+        if (this.recordSectorCompletion(2, s3Time)) {
+          sectorPbUpdated = true;
+        }
 
         lapCompleted = true;
         completedLapTimeMs = this.currentLapTimeMs;
@@ -275,6 +339,7 @@ export class LapTracker {
       completedLapTimeMs,
       completedLapValid,
       isNewBestLap,
+      sectorPbUpdated,
     );
   }
 
@@ -292,7 +357,7 @@ export class LapTracker {
           track,
         )
       : null;
-    return this.buildResult(currentS, liveDeltaMs, false, null, false, false);
+    return this.buildResult(currentS, liveDeltaMs, false, null, false, false, false);
   }
 
   private buildResult(
@@ -302,6 +367,7 @@ export class LapTracker {
     completedLapTimeMs: number | null,
     completedLapValid: boolean,
     isNewBestLap: boolean,
+    sectorPbUpdated: boolean,
   ): LapStepResult {
     return {
       phase: this.phase,
@@ -316,6 +382,9 @@ export class LapTracker {
       lapTimesMs: [...this.lapTimesMs],
       currentSector: this.currentSector,
       sectorTimesMs: [...this.sectorTimesMs],
+      bestSectorTimesMs: [...this.personalBestSectorTimesMs],
+      lastSectorEvent: this.lastSectorEvent,
+      sectorPbUpdated,
       lapValid: this.lapValid,
       lapCompleted,
       completedLapTimeMs,

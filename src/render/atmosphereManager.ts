@@ -304,6 +304,99 @@ function createProceduralCloudySky(
   return texture;
 }
 
+function createTokyoNightSkyTexture(): THREE.CanvasTexture | null {
+  if (typeof document === 'undefined') return null;
+
+  const w = SKY_CANVAS_WIDTH;
+  const h = SKY_CANVAS_HEIGHT;
+  const horizonY = h * 0.5;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  // 1. Midnight blue-purple zenith to indigo sky & dark urban lower hemisphere
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
+  skyGrad.addColorStop(0.0, '#050816');
+  skyGrad.addColorStop(0.24, '#091026');
+  skyGrad.addColorStop(0.42, '#0e1530');
+  skyGrad.addColorStop(0.5, '#191d3b');
+  skyGrad.addColorStop(0.55, '#111526');
+  skyGrad.addColorStop(0.75, '#090c17');
+  skyGrad.addColorStop(1.0, '#05070e');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, w, h);
+
+  // 2. Subtle warm/magenta/cyan Tokyo horizon city skyglow lobes
+  const rand = createSeededRandom(8842);
+  const glowColors = [
+    'rgba(255, 138, 86, 0.22)',
+    'rgba(214, 92, 184, 0.18)',
+    'rgba(74, 188, 255, 0.18)',
+    'rgba(255, 196, 120, 0.16)',
+  ];
+  for (let i = 0; i < 14; i++) {
+    const cx = rand() * w;
+    const cy = horizonY - 12 + (rand() - 0.5) * 32;
+    const rx = 85 + rand() * 145;
+    const ry = 22 + rand() * 34;
+    drawWrappedRadial(ctx, w, cx, cy, rx, ry, glowColors[i % glowColors.length], 'rgba(14,21,48,0)');
+  }
+
+  // 3. Faint crisp stars in upper midnight dome
+  for (let i = 0; i < 180; i++) {
+    const sx = rand() * w;
+    const sy = rand() * horizonY * 0.78;
+    const alpha = 0.18 + rand() * 0.55;
+    const size = rand() < 0.14 ? 2 : 1;
+    ctx.fillStyle = rand() < 0.25 ? `rgba(190, 215, 255, ${alpha})` : `rgba(255, 250, 244, ${alpha})`;
+    ctx.fillRect(sx, sy, size, size);
+  }
+
+  // 4. Distant dark Tokyo skyline silhouette & vivid horizon specular light strips for PMREM car-paint highlights
+  ctx.fillStyle = '#070a14';
+  for (let x = 0; x < w; x += 14) {
+    const bh = 8 + rand() * 34;
+    ctx.fillRect(x, horizonY - bh, 12, bh + 6);
+  }
+
+  const stripPalette = [
+    'rgba(255, 240, 210, 0.92)',
+    'rgba(120, 224, 255, 0.88)',
+    'rgba(255, 118, 200, 0.85)',
+    'rgba(255, 178, 92, 0.90)',
+  ];
+  for (let i = 0; i < 64; i++) {
+    const lx = rand() * w;
+    const ly = horizonY - 26 + rand() * 36;
+    const lw = 6 + rand() * 32;
+    const lh = 1.5 + rand() * 3.0;
+    ctx.fillStyle = stripPalette[i % stripPalette.length];
+    ctx.fillRect(lx, ly, lw, lh);
+    if (lx + lw > w) {
+      ctx.fillRect(lx - w, ly, lw, lh);
+    }
+  }
+
+  // Soft horizon atmospheric blend matching night fog (#090d1f)
+  const fogVeil = ctx.createLinearGradient(0, horizonY - 22, 0, horizonY + 28);
+  fogVeil.addColorStop(0.0, 'rgba(9, 13, 31, 0)');
+  fogVeil.addColorStop(0.58, 'rgba(9, 13, 31, 0.42)');
+  fogVeil.addColorStop(1.0, 'rgba(9, 13, 31, 0)');
+  ctx.fillStyle = fogVeil;
+  ctx.fillRect(0, horizonY - 22, w, 50);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.mapping = THREE.EquirectangularReflectionMapping;
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = false;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 export class AtmosphereManager {
   private readonly scene: THREE.Scene;
   private readonly renderer: THREE.WebGLRenderer;
@@ -318,9 +411,13 @@ export class AtmosphereManager {
 
   private hdrTexture: THREE.DataTexture | null = null;
   private hdrEnvTarget: THREE.WebGLRenderTarget | null = null;
+  private nightMode = false;
+  private nightSkyTex: THREE.CanvasTexture | null = null;
+  private nightEnvTarget: THREE.WebGLRenderTarget | null = null;
   private currentPreset: LightingPreset | null = null;
   private currentShadowQuality: GraphicsQuality | null = null;
   private lastTargetX = 0;
+  private lastTargetY = 0;
   private lastTargetZ = 0;
   private disposed = false;
 
@@ -410,7 +507,7 @@ export class AtmosphereManager {
         this.hdrEnvTarget = envRt;
 
         // Upgrade active scene sky + IBL to real HDRI, then free procedural VRAM
-        if (this.currentPreset) {
+        if (this.currentPreset && !this.nightMode) {
           this.applyEnvironmentForPreset(this.currentPreset);
         }
         this.disposeProceduralCaches();
@@ -465,7 +562,66 @@ export class AtmosphereManager {
     this.scene.environmentRotation.set(0, 0, 0);
   }
 
+  private ensureNightEnvironment(): void {
+    if (this.nightSkyTex && this.nightEnvTarget) return;
+    const skyTex = this.nightSkyTex ?? createTokyoNightSkyTexture();
+    if (!skyTex) return;
+    this.nightSkyTex = skyTex;
+    if (!this.nightEnvTarget) {
+      const pmrem = new THREE.PMREMGenerator(this.renderer);
+      pmrem.compileEquirectangularShader();
+      this.nightEnvTarget = pmrem.fromEquirectangular(skyTex);
+      pmrem.dispose();
+    }
+  }
+
+  public setNightMode(enabled: boolean): void {
+    if (enabled) {
+      this.nightMode = true;
+      this.ensureNightEnvironment();
+
+      this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+      this.renderer.toneMappingExposure = 1.10;
+
+      this.scene.background = this.nightSkyTex;
+      this.scene.backgroundIntensity = 1.0;
+      this.scene.backgroundBlurriness = 0;
+      this.scene.backgroundRotation.set(0, 0, 0);
+
+      this.scene.environment = this.nightEnvTarget ? this.nightEnvTarget.texture : null;
+      this.scene.environmentIntensity = 0.92;
+      this.scene.environmentRotation.set(0, 0, 0);
+
+      this.fog.color.setHex(0x090d1f);
+      this.fog.density = 0.0020;
+
+      this.hemiLight.color.setHex(0x3a4f8a);
+      this.hemiLight.groundColor.setHex(0x161924);
+      this.hemiLight.intensity = 0.62;
+
+      computeSunDirection(32, 138, this.sunDir);
+      this.sunLight.color.setHex(0x8aa8e8);
+      this.sunLight.intensity = 0.85;
+
+      this.fillLight.color.setHex(0xc878b8);
+      this.fillLight.intensity = 0.38;
+
+      this.updateSunTarget(this.lastTargetX, this.lastTargetZ, this.lastTargetY);
+      return;
+    }
+
+    if (!this.nightMode) return;
+    this.nightMode = false;
+    const restorePreset = this.currentPreset ?? 'golden';
+    this.currentPreset = null;
+    this.applyPreset(restorePreset);
+  }
+
   public applyPreset(preset: LightingPreset): void {
+    if (this.nightMode) {
+      this.currentPreset = preset;
+      return;
+    }
     if (this.currentPreset === preset) return;
     this.currentPreset = preset;
 
@@ -489,7 +645,7 @@ export class AtmosphereManager {
     this.fog.density = cfg.fogDensity;
 
     this.applyEnvironmentForPreset(preset);
-    this.updateSunTarget(this.lastTargetX, this.lastTargetZ);
+    this.updateSunTarget(this.lastTargetX, this.lastTargetZ, this.lastTargetY);
   }
 
   public setShadowQuality(quality: GraphicsQuality): void {
@@ -507,24 +663,25 @@ export class AtmosphereManager {
     }
   }
 
-  public updateSunTarget(x: number, z: number): void {
+  public updateSunTarget(x: number, z: number, y = 0): void {
     this.lastTargetX = x;
+    this.lastTargetY = y;
     this.lastTargetZ = z;
     this.sunLight.position.set(
       x + this.sunDir.x * SUN_DISTANCE,
-      this.sunDir.y * SUN_DISTANCE,
+      y + this.sunDir.y * SUN_DISTANCE,
       z + this.sunDir.z * SUN_DISTANCE,
     );
-    this.sunLight.target.position.set(x, 0, z);
+    this.sunLight.target.position.set(x, y, z);
     this.sunLight.target.updateMatrixWorld();
 
     // Opposite sky fill light keeps shadowed car flanks & aero vanes readable
     this.fillLight.position.set(
       x - this.sunDir.x * SUN_DISTANCE,
-      Math.max(24, this.sunDir.y * SUN_DISTANCE * 0.65),
+      y + Math.max(24, this.sunDir.y * SUN_DISTANCE * 0.65),
       z - this.sunDir.z * SUN_DISTANCE,
     );
-    this.fillLight.target.position.set(x, 0, z);
+    this.fillLight.target.position.set(x, y, z);
     this.fillLight.target.updateMatrixWorld();
   }
 
@@ -532,6 +689,15 @@ export class AtmosphereManager {
     this.disposed = true;
 
     this.disposeProceduralCaches();
+
+    if (this.nightEnvTarget) {
+      this.nightEnvTarget.dispose();
+      this.nightEnvTarget = null;
+    }
+    if (this.nightSkyTex) {
+      this.nightSkyTex.dispose();
+      this.nightSkyTex = null;
+    }
 
     if (this.hdrEnvTarget) {
       this.hdrEnvTarget.dispose();

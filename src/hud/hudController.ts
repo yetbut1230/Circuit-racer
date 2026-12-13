@@ -1,14 +1,13 @@
 import {
   clamp,
   wrapArcLength,
-  type DriftStage,
   type GraphicsQuality,
   type LightingPreset,
   type RaceSessionState,
+  type RacingLineMode,
   type RenderFrameState,
   type TrackQuery,
 } from '../contracts/index';
-import { DRIFT_ANGLE_THRESHOLDS_DEG } from '../physics/index';
 import {
   DEFAULT_KEY_BINDINGS,
   formatKeyCodeLabel,
@@ -17,6 +16,7 @@ import {
   type TouchAction,
 } from '../input/index';
 import './hud.css';
+import { DriftArcMeter } from './driftArcMeter';
 import {
   applyGroupLayoutToElement,
   clearGroupLayoutFromElement,
@@ -30,6 +30,8 @@ import {
 } from './hudLayout';
 import { HudLayoutEditor } from './layoutEditor';
 import { MinimapRenderer } from './minimapRenderer';
+import { RallyCornerSign } from './rallyCornerSign';
+import { getNextTargetMedal } from '../race/index';
 import { SettingsModal } from './settingsModal';
 import type { TouchControlsOverlay } from './touchControls';
 
@@ -52,6 +54,8 @@ export interface HudControllerOptions {
   onRestart?: () => void;
   onReturnToMenu?: () => void;
   onOpenGarage?: () => void;
+  onSetRacingLineMode?: (mode: RacingLineMode) => void;
+  onToggleCameraShake?: () => void;
   onLayoutEditorOpenChange?: (open: boolean) => void;
 }
 
@@ -209,12 +213,6 @@ function formatTickLabel(rpm: number): string {
   return String(Math.round(rpm));
 }
 
-const DRIFT_STAGE_LABELS: Record<Exclude<DriftStage, 'none'>, string> = {
-  safe: '安全',
-  high_risk: '高危',
-  out_of_control: '失控',
-};
-
 function createSvgIcon(paths: string, viewBox = '0 0 24 24'): string {
   return `<svg class="hud-icon-svg" viewBox="${viewBox}" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 }
@@ -237,11 +235,14 @@ const ICON_GEAR = createSvgIcon(
 
 export class HudController {
   private readonly root: HTMLDivElement;
-  private readonly minimap: MinimapRenderer;
-  private readonly trackLength: number;
+  private readonly minimapWrap: HTMLDivElement;
+  private minimap: MinimapRenderer;
+  private trackId: string;
+  private trackLength: number;
 
-  // Top-center primary inverted-trapezoid cluster
+  // Top-center primary telemetry bar
   private readonly progressEl: HTMLSpanElement;
+  private readonly topLapTimeEl: HTMLDivElement;
   private readonly gearEl: HTMLDivElement;
   private readonly speedLeadEl: HTMLSpanElement;
   private readonly speedActiveEl: HTMLSpanElement;
@@ -251,11 +252,22 @@ export class HudController {
   private readonly lapCurrEl: HTMLSpanElement;
   private readonly lapTotalEl: HTMLSpanElement;
 
-  // Angled RPM sub-bar
+  // Angled segmented RPM sub-bar + Sector split popup
+  private readonly rpmTrackEl: HTMLDivElement;
   private readonly rpmFillEl: HTMLDivElement;
   private readonly rpmTickEls: HTMLSpanElement[] = [];
   private readonly throttleMicroEl: HTMLDivElement;
   private readonly brakeMicroEl: HTMLDivElement;
+  private readonly sectorSplitEl: HTMLDivElement;
+  private readonly sectorSplitLabelEl: HTMLSpanElement;
+  private readonly sectorSplitTimeEl: HTMLSpanElement;
+  private readonly sectorSplitDeltaEl: HTMLSpanElement;
+  private sectorSplitTimer: number | null = null;
+  private lastSectorEventSeq = 0;
+
+  // WRC Rally corner warning sign & car-side drift arc
+  private readonly rallySign: RallyCornerSign;
+  private readonly driftArc: DriftArcMeter;
 
   // Countdown & alerts
   private readonly gantryEl: HTMLDivElement;
@@ -263,23 +275,20 @@ export class HudController {
   private readonly alertPillEl: HTMLDivElement;
   private readonly recoveryToastEl: HTMLDivElement;
 
-  // Minimal 3-stage drift meter
-  private readonly driftMeterEl: HTMLDivElement;
-  private readonly driftStageEl: HTMLSpanElement;
-  private readonly driftAngleEl: HTMLSpanElement;
-  private readonly driftSegFills: HTMLDivElement[] = [];
-
-  // Top-left borderless timing + minimap
-  private readonly currentTimeEl: HTMLDivElement;
+  // Top-left borderless best/delta + minimap
   private readonly bestTimeEl: HTMLSpanElement;
   private readonly deltaEl: HTMLSpanElement;
   private readonly sectorEl: HTMLSpanElement;
 
-  // Top-right borderless rank & micro status
+  // Top-right target lap bar + rank & micro status
+  private readonly targetBarEl: HTMLDivElement;
+  private readonly targetMedalEl: HTMLSpanElement;
+  private readonly targetTextEl: HTMLSpanElement;
   private readonly rankPosEl: HTMLSpanElement;
   private readonly rankTotalEl: HTMLSpanElement;
   private readonly microStatusEl: HTMLSpanElement;
   private readonly mutePillEl: HTMLSpanElement;
+  private lastTargetKey = '';
 
   // Bottom-right action stack
   private readonly actionStack: HTMLDivElement;
@@ -291,6 +300,7 @@ export class HudController {
 
   // Session complete modal
   private readonly finishModal: HTMLDivElement;
+  private readonly finishKickerEl: HTMLDivElement;
   private readonly finishBestEl: HTMLDivElement;
   private readonly finishLapsEl: HTMLDivElement;
   private readonly finishRestartBtn: HTMLButtonElement;
@@ -317,9 +327,6 @@ export class HudController {
   private lastAlertVisible = false;
   private lastRecoveryNotice = false;
   private lastRecoveryCooldown = false;
-  private lastDriftVisible = false;
-  private lastDriftStage: DriftStage = 'none';
-  private lastDriftAngleText = '';
   private lastCurrentTime = '';
   private lastBestTime = '';
   private lastDeltaText = '';
@@ -343,11 +350,12 @@ export class HudController {
     private readonly onAction?: (action: TouchAction) => void,
     private readonly options?: HudControllerOptions,
   ) {
+    this.trackId = track.definition.id;
     this.trackLength = track.definition.totalLength;
     this.root = document.createElement('div');
     this.root.className = 'hud-root';
 
-    // 1. Top-Center Inverted Trapezoid + RPM Sub-bar + Countdown/Alert
+    // 1. Top-Center Slim Telemetry Bar + Segmented RPM Bar + Sector Split + Countdown/Alert
     const topCenter = document.createElement('div');
     topCenter.className = 'hud-top-center';
 
@@ -355,14 +363,17 @@ export class HudController {
     cluster.className = 'hud-cluster';
     cluster.innerHTML = `
       <div class="hud-cluster-glass"></div>
-      <svg class="hud-cluster-frame" viewBox="0 0 420 62" preserveAspectRatio="none" aria-hidden="true">
-        <path d="M 1 0 L 36 61 L 384 61 L 419 0" fill="none" stroke="rgba(202, 226, 255, 0.56)" stroke-width="1.2" vector-effect="non-scaling-stroke" />
-        <path d="M 96 6 L 96 56" fill="none" stroke="rgba(202, 226, 255, 0.24)" stroke-width="1" vector-effect="non-scaling-stroke" />
-        <path d="M 324 6 L 324 56" fill="none" stroke="rgba(202, 226, 255, 0.24)" stroke-width="1" vector-effect="non-scaling-stroke" />
+      <svg class="hud-cluster-frame" viewBox="0 0 468 54" preserveAspectRatio="none" aria-hidden="true">
+        <path d="M 1 0 L 28 53 L 440 53 L 467 0" fill="none" stroke="rgba(202, 226, 255, 0.56)" stroke-width="1.2" vector-effect="non-scaling-stroke" />
+        <path d="M 118 6 L 118 47" fill="none" stroke="rgba(202, 226, 255, 0.24)" stroke-width="1" vector-effect="non-scaling-stroke" />
+        <path d="M 350 6 L 350 47" fill="none" stroke="rgba(202, 226, 255, 0.24)" stroke-width="1" vector-effect="non-scaling-stroke" />
       </svg>
       <div class="hud-cluster-content">
         <div class="hud-wing hud-wing-left">
-          <span class="hud-progress-val" data-progress>0</span><span class="hud-progress-unit">%</span>
+          <div class="hud-wing-progress">
+            <span class="hud-progress-val" data-progress>0</span><span class="hud-progress-unit">%</span>
+          </div>
+          <div class="hud-top-laptime" data-top-laptime>00:00.000</div>
         </div>
         <div class="hud-core">
           <div class="hud-gear" data-gear>1</div>
@@ -379,11 +390,13 @@ export class HudController {
           </div>
         </div>
         <div class="hud-wing hud-wing-right">
+          <span class="hud-wing-kicker">LAP</span>
           <span class="hud-lap-curr" data-lap-curr>1</span><span class="hud-lap-total" data-lap-total>/3</span>
         </div>
       </div>
     `;
     this.progressEl = cluster.querySelector('[data-progress]') as HTMLSpanElement;
+    this.topLapTimeEl = cluster.querySelector('[data-top-laptime]') as HTMLDivElement;
     this.gearEl = cluster.querySelector('[data-gear]') as HTMLDivElement;
     this.speedLeadEl = cluster.querySelector('[data-speed-lead]') as HTMLSpanElement;
     this.speedActiveEl = cluster.querySelector('[data-speed-active]') as HTMLSpanElement;
@@ -398,8 +411,9 @@ export class HudController {
     rpmSubbar.className = 'hud-rpm-subbar';
     rpmSubbar.innerHTML = `
       <div class="hud-rpm-tag">RPM</div>
-      <div class="hud-rpm-track">
+      <div class="hud-rpm-track" data-rpm-track>
         <div class="hud-rpm-fill" data-rpm-fill></div>
+        <div class="hud-rpm-seg-mask" aria-hidden="true"></div>
         <div class="hud-rpm-ticks">
           <span data-tick="0">1600</span>
           <span data-tick="1">5300</span>
@@ -411,6 +425,7 @@ export class HudController {
         </div>
       </div>
     `;
+    this.rpmTrackEl = rpmSubbar.querySelector('[data-rpm-track]') as HTMLDivElement;
     this.rpmFillEl = rpmSubbar.querySelector('[data-rpm-fill]') as HTMLDivElement;
     for (let i = 0; i < 3; i++) {
       this.rpmTickEls.push(rpmSubbar.querySelector(`[data-tick="${i}"]`) as HTMLSpanElement);
@@ -418,6 +433,19 @@ export class HudController {
     this.throttleMicroEl = rpmSubbar.querySelector('[data-throttle-micro]') as HTMLDivElement;
     this.brakeMicroEl = rpmSubbar.querySelector('[data-brake-micro]') as HTMLDivElement;
     topCenter.appendChild(rpmSubbar);
+
+    this.sectorSplitEl = document.createElement('div');
+    this.sectorSplitEl.className = 'hud-sector-split';
+    this.sectorSplitEl.setAttribute('data-status', 'green');
+    this.sectorSplitEl.innerHTML = `
+      <span class="hud-sector-split-label" data-sector-split-label>S1 用时</span>
+      <span class="hud-sector-split-time" data-sector-split-time>00:00.000</span>
+      <span class="hud-sector-split-delta" data-sector-split-delta>--.---</span>
+    `;
+    this.sectorSplitLabelEl = this.sectorSplitEl.querySelector('[data-sector-split-label]') as HTMLSpanElement;
+    this.sectorSplitTimeEl = this.sectorSplitEl.querySelector('[data-sector-split-time]') as HTMLSpanElement;
+    this.sectorSplitDeltaEl = this.sectorSplitEl.querySelector('[data-sector-split-delta]') as HTMLSpanElement;
+    topCenter.appendChild(this.sectorSplitEl);
 
     this.gantryEl = document.createElement('div');
     this.gantryEl.className = 'hud-lights-gantry';
@@ -441,66 +469,40 @@ export class HudController {
     this.recoveryToastEl.setAttribute('aria-live', 'polite');
     topCenter.appendChild(this.recoveryToastEl);
 
-    const safeSpan = DRIFT_ANGLE_THRESHOLDS_DEG.HIGH_RISK_MIN_DEG;
-    const riskSpan =
-      DRIFT_ANGLE_THRESHOLDS_DEG.OUT_OF_CONTROL_MIN_DEG -
-      DRIFT_ANGLE_THRESHOLDS_DEG.HIGH_RISK_MIN_DEG;
-    const oocSpan =
-      DRIFT_ANGLE_THRESHOLDS_DEG.MAX_ANGLE_DEG -
-      DRIFT_ANGLE_THRESHOLDS_DEG.OUT_OF_CONTROL_MIN_DEG;
-
-    this.driftMeterEl = document.createElement('div');
-    this.driftMeterEl.className = 'hud-drift-meter';
-    this.driftMeterEl.setAttribute('data-stage', 'safe');
-    this.driftMeterEl.innerHTML = `
-      <div class="hud-drift-head">
-        <span class="hud-drift-stage" data-drift-stage>安全</span>
-        <span class="hud-drift-angle" data-drift-angle>0°</span>
-      </div>
-      <div class="hud-drift-bar">
-        <div class="hud-drift-seg is-safe" style="flex:${safeSpan}"><div class="hud-drift-fill" data-drift-fill="0"></div></div>
-        <div class="hud-drift-seg is-risk" style="flex:${riskSpan}"><div class="hud-drift-fill" data-drift-fill="1"></div></div>
-        <div class="hud-drift-seg is-ooc" style="flex:${oocSpan}"><div class="hud-drift-fill" data-drift-fill="2"></div></div>
-      </div>
-    `;
-    this.driftStageEl = this.driftMeterEl.querySelector('[data-drift-stage]') as HTMLSpanElement;
-    this.driftAngleEl = this.driftMeterEl.querySelector('[data-drift-angle]') as HTMLSpanElement;
-    for (let i = 0; i < 3; i++) {
-      this.driftSegFills.push(
-        this.driftMeterEl.querySelector(`[data-drift-fill="${i}"]`) as HTMLDivElement,
-      );
-    }
-    topCenter.appendChild(this.driftMeterEl);
-
+    this.rallySign = new RallyCornerSign(topCenter);
     this.root.appendChild(topCenter);
 
-    // 2. Top-Left Borderless Lap Timer + Best/Delta + Floating Minimap
+    this.driftArc = new DriftArcMeter(this.root);
+
+    // 2. Top-Left Best/Delta + Floating Minimap
     const topLeft = document.createElement('div');
     topLeft.className = 'hud-top-left';
     topLeft.innerHTML = `
-      <div class="hud-time-main" data-time-main>00:00.000</div>
       <div class="hud-time-meta">
         <span class="hud-best-inline">BEST <strong data-best>--:--.---</strong></span>
         <span class="hud-delta neutral" data-delta>--.---</span>
         <span class="hud-sector-inline" data-sector>S1</span>
       </div>
     `;
-    this.currentTimeEl = topLeft.querySelector('[data-time-main]') as HTMLDivElement;
     this.bestTimeEl = topLeft.querySelector('[data-best]') as HTMLSpanElement;
     this.deltaEl = topLeft.querySelector('[data-delta]') as HTMLSpanElement;
     this.sectorEl = topLeft.querySelector('[data-sector]') as HTMLSpanElement;
 
-    const minimapWrap = document.createElement('div');
-    minimapWrap.className = 'hud-minimap-wrap';
+    this.minimapWrap = document.createElement('div');
+    this.minimapWrap.className = 'hud-minimap-wrap';
     this.minimap = new MinimapRenderer(track);
-    minimapWrap.appendChild(this.minimap.canvas);
-    topLeft.appendChild(minimapWrap);
+    this.minimapWrap.appendChild(this.minimap.canvas);
+    topLeft.appendChild(this.minimapWrap);
     this.root.appendChild(topLeft);
 
-    // 3. Top-Right Borderless Italic Rank + Subtle Micro Telemetry
+    // 3. Top-Right Target Lap Bar + Borderless Italic Rank & Subtle Micro Telemetry
     const topRight = document.createElement('div');
     topRight.className = 'hud-top-right';
     topRight.innerHTML = `
+      <div class="hud-target-bar" data-target-bar data-tier="bronze">
+        <span class="hud-target-medal" data-target-medal>铜牌</span>
+        <span class="hud-target-text" data-target-text>目标 01:02.000</span>
+      </div>
       <div class="hud-rank">
         <span class="hud-rank-pos" data-rank-pos>1</span><span class="hud-rank-total" data-rank-total>/1</span>
       </div>
@@ -509,6 +511,9 @@ export class HudController {
         <span class="hud-micro-status" data-micro-status>CHASE · 60 FPS</span>
       </div>
     `;
+    this.targetBarEl = topRight.querySelector('[data-target-bar]') as HTMLDivElement;
+    this.targetMedalEl = topRight.querySelector('[data-target-medal]') as HTMLSpanElement;
+    this.targetTextEl = topRight.querySelector('[data-target-text]') as HTMLSpanElement;
     this.rankPosEl = topRight.querySelector('[data-rank-pos]') as HTMLSpanElement;
     this.rankTotalEl = topRight.querySelector('[data-rank-total]') as HTMLSpanElement;
     this.mutePillEl = topRight.querySelector('[data-mute-pill]') as HTMLSpanElement;
@@ -547,12 +552,13 @@ export class HudController {
     this.finishModal.className = 'hud-finish-modal';
     this.finishModal.style.display = 'none';
     this.finishModal.innerHTML = `
-      <div class="hud-finish-kicker">CHECKERED FLAG // ${track.definition.name}</div>
+      <div class="hud-finish-kicker" data-finish-kicker>CHECKERED FLAG // ${track.definition.name}</div>
       <div class="hud-finish-title">SESSION COMPLETE</div>
       <div class="hud-finish-best" data-finish-best>BEST LAP --:--.---</div>
       <div class="hud-finish-laps" data-finish-laps></div>
       <button type="button" class="hud-finish-btn" data-finish-restart>RESTART RACE</button>
     `;
+    this.finishKickerEl = this.finishModal.querySelector('[data-finish-kicker]') as HTMLDivElement;
     this.finishBestEl = this.finishModal.querySelector('[data-finish-best]') as HTMLDivElement;
     this.finishLapsEl = this.finishModal.querySelector('[data-finish-laps]') as HTMLDivElement;
     this.finishRestartBtn = this.finishModal.querySelector(
@@ -616,6 +622,12 @@ export class HudController {
         },
         onOpenGarage: () => {
           this.options?.onOpenGarage?.();
+        },
+        onSetRacingLineMode: (mode) => {
+          this.options?.onSetRacingLineMode?.(mode);
+        },
+        onToggleCameraShake: () => {
+          this.options?.onToggleCameraShake?.();
         },
         onOpenLayoutEditor: () => {
           this.settingsModal?.setOpen(false);
@@ -693,6 +705,45 @@ export class HudController {
 
   public setRacingHudVisible(visible: boolean): void {
     this.root.style.display = visible ? '' : 'none';
+  }
+
+  public setTrack(track: TrackQuery): void {
+    this.trackId = track.definition.id;
+    this.trackLength = track.definition.totalLength;
+    this.finishKickerEl.textContent = `CHECKERED FLAG // ${track.definition.name}`;
+
+    const nextMinimap = new MinimapRenderer(track);
+    this.minimapWrap.replaceChildren(nextMinimap.canvas);
+    this.minimap = nextMinimap;
+
+    if (this.sectorSplitTimer !== null) {
+      window.clearTimeout(this.sectorSplitTimer);
+      this.sectorSplitTimer = null;
+    }
+    this.sectorSplitEl.classList.remove('is-visible');
+    this.lastSectorEventSeq = 0;
+    this.lastTargetKey = '';
+    this.lastProgress = '';
+    this.lastLapCurr = '';
+    this.lastLapTotal = '';
+    this.lastGantryVisible = false;
+    this.lastLitLights = -1;
+    this.lastAlertText = '';
+    this.lastAlertVisible = false;
+    this.lastCurrentTime = '';
+    this.lastBestTime = '';
+    this.lastDeltaText = '';
+    this.lastDeltaClass = '';
+    this.lastDeltaSign = 'neutral';
+    this.lastDeltaNull = true;
+    this.lastDeltaRenderMs = -Infinity;
+    this.lastSectorText = '';
+    this.lastRankPos = '';
+    this.lastRankTotal = '';
+    this.lastFinishVisible = false;
+    this.lastFinishLapsKey = '';
+    this.finishModal.style.display = 'none';
+    this.rallySign.update(null);
   }
 
   public openSettings(fromMenu: boolean, frame?: RenderFrameState): void {
@@ -846,6 +897,7 @@ export class HudController {
     if (isRedline !== this.lastRedline) {
       this.lastRedline = isRedline;
       this.rpmFillEl.classList.toggle('redline', isRedline);
+      this.rpmTrackEl.classList.toggle('is-redline-flash', isRedline);
     }
 
     const tickKey = `${idleRpm}:${redlineRpm}`;
@@ -906,51 +958,53 @@ export class HudController {
       this.resetBtn.classList.toggle('is-cooldown', recoveryCooldown);
     }
 
-    // Minimal 3-stage drift meter
-    const driftStage = vehicle.driftStage ?? 'none';
-    const driftVisible = driftStage !== 'none';
-    if (driftVisible !== this.lastDriftVisible) {
-      this.lastDriftVisible = driftVisible;
-      this.driftMeterEl.classList.toggle('is-visible', driftVisible);
-    }
-    if (driftVisible) {
-      if (driftStage !== this.lastDriftStage) {
-        this.lastDriftStage = driftStage;
-        this.driftMeterEl.setAttribute('data-stage', driftStage);
-        this.driftStageEl.textContent = DRIFT_STAGE_LABELS[driftStage];
-      }
-      const angleDeg = Math.max(0, vehicle.driftAngleDeg ?? 0);
-      const angleText = `${Math.round(angleDeg)}°`;
-      if (angleText !== this.lastDriftAngleText) {
-        this.lastDriftAngleText = angleText;
-        this.driftAngleEl.textContent = angleText;
-      }
+    // Car-side curved 3-stage drift arc
+    this.driftArc.update(vehicle.driftStage ?? 'none', vehicle.driftAngleDeg ?? 0);
 
-      const { HIGH_RISK_MIN_DEG, OUT_OF_CONTROL_MIN_DEG, MAX_ANGLE_DEG } =
-        DRIFT_ANGLE_THRESHOLDS_DEG;
-      const seg0 = clamp(angleDeg / HIGH_RISK_MIN_DEG, 0, 1);
-      const seg1 = clamp(
-        (angleDeg - HIGH_RISK_MIN_DEG) / Math.max(1, OUT_OF_CONTROL_MIN_DEG - HIGH_RISK_MIN_DEG),
-        0,
-        1,
-      );
-      const seg2 = clamp(
-        (angleDeg - OUT_OF_CONTROL_MIN_DEG) / Math.max(1, MAX_ANGLE_DEG - OUT_OF_CONTROL_MIN_DEG),
-        0,
-        1,
-      );
-      this.driftSegFills[0].style.transform = `scaleX(${seg0.toFixed(4)})`;
-      this.driftSegFills[1].style.transform = `scaleX(${seg1.toFixed(4)})`;
-      this.driftSegFills[2].style.transform = `scaleX(${seg2.toFixed(4)})`;
-    } else if (this.lastDriftStage !== 'none') {
-      this.lastDriftStage = 'none';
-    }
-
-    // Top-left borderless timing
+    // Top-center live lap time & top-left best/delta
     const currentTimeText = formatLapTimeMs(race.currentLapTimeMs);
     if (currentTimeText !== this.lastCurrentTime) {
       this.lastCurrentTime = currentTimeText;
-      this.currentTimeEl.textContent = currentTimeText;
+      this.topLapTimeEl.textContent = currentTimeText;
+    }
+
+    // S1 / S2 / S3 2.5s split popover
+    const sectorEvt = race.lastSectorEvent ?? null;
+    if (!sectorEvt && this.lastSectorEventSeq !== 0) {
+      this.lastSectorEventSeq = 0;
+      this.sectorSplitEl.classList.remove('is-visible');
+      if (this.sectorSplitTimer !== null) {
+        window.clearTimeout(this.sectorSplitTimer);
+        this.sectorSplitTimer = null;
+      }
+    } else if (sectorEvt && sectorEvt.seq !== this.lastSectorEventSeq) {
+      this.lastSectorEventSeq = sectorEvt.seq;
+      this.sectorSplitEl.setAttribute('data-status', sectorEvt.status);
+      this.sectorSplitLabelEl.textContent = `S${sectorEvt.sector} 用时`;
+      this.sectorSplitTimeEl.textContent = formatLapTimeMs(sectorEvt.timeMs);
+      const formattedDelta = formatDeltaMs(sectorEvt.deltaMs);
+      this.sectorSplitDeltaEl.textContent =
+        sectorEvt.deltaMs === null ? (sectorEvt.status === 'purple' ? 'PB' : '--.---') : formattedDelta.text;
+      this.sectorSplitEl.classList.add('is-visible');
+      if (this.sectorSplitTimer !== null) {
+        window.clearTimeout(this.sectorSplitTimer);
+      }
+      this.sectorSplitTimer = window.setTimeout(() => {
+        this.sectorSplitTimer = null;
+        this.sectorSplitEl.classList.remove('is-visible');
+      }, 2500);
+    }
+
+    // Top-right target lap medal bar
+    const nextTarget = getNextTargetMedal(this.trackId, race.bestLapTimeMs);
+    const targetKey = `${nextTarget.tier}|${nextTarget.achievedGold ? '1' : '0'}`;
+    if (targetKey !== this.lastTargetKey) {
+      this.lastTargetKey = targetKey;
+      this.targetBarEl.setAttribute('data-tier', nextTarget.tier);
+      this.targetMedalEl.textContent = nextTarget.achievedGold ? '金牌达成' : nextTarget.labelZh;
+      this.targetTextEl.textContent = nextTarget.achievedGold
+        ? formatLapTimeMs(race.bestLapTimeMs)
+        : `目标 ${formatLapTimeMs(nextTarget.targetTimeMs)}`;
     }
 
     const bestTimeText = formatLapTimeMs(race.bestLapTimeMs);
@@ -1055,11 +1109,20 @@ export class HudController {
     }
 
     if (!hudHidden) {
-      this.minimap.render(vehicle.position, vehicle.yaw, race.ghostSample);
+      const alert = this.minimap.render(vehicle.position, vehicle.yaw, race.ghostSample, vehicle.s);
+      this.rallySign.update(race.phase === 'running' ? alert : null);
+    } else {
+      this.rallySign.update(null);
     }
   }
 
   public destroy(): void {
+    if (this.sectorSplitTimer !== null) {
+      window.clearTimeout(this.sectorSplitTimer);
+      this.sectorSplitTimer = null;
+    }
+    this.rallySign.destroy();
+    this.driftArc.destroy();
     this.settingsModal?.destroy();
     this.layoutEditor?.destroy();
     for (const cleanup of this.cleanupListeners) {
