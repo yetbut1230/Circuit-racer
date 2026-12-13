@@ -42,7 +42,7 @@ export class CameraRig {
   private initialized = false;
   private lookAheadSide = 0;
   private chaseHeading = 0;
-  private currentFov = 55;
+  private currentFov = 58;
   private driftSwingYaw = 0;
   private shakeTime = 0;
   private lastMode: CameraMode = 'chase';
@@ -135,7 +135,7 @@ export class CameraRig {
     );
     this.lookAheadSide = 0;
     this.chaseHeading = vehicle.yaw;
-    this.currentFov = 55;
+    this.currentFov = 58;
     this.driftSwingYaw = 0;
     this.shakeTime = 0;
     this.resetOrbit();
@@ -415,9 +415,11 @@ export class CameraRig {
       );
       camera.lookAt(this.currentLook);
 
-      const speedFovRatio = clamp(vehicle.speedMs / (230 / 3.6), 0, 1);
-      const targetFov = 55 + speedFovRatio * 17;
-      this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-5.5 * safeDt));
+      const speedT = clamp((vehicle.speedMs * 3.6) / 280, 0, 1);
+      const driveTargetFov = 58 + (73.5 - 58) * Math.pow(speedT, 1.15);
+      const targetFov = THREE.MathUtils.lerp(driveTargetFov, 58, this.orbitBlend);
+      const fovRate = targetFov < this.currentFov ? 6.8 : 4.6;
+      this.currentFov += (targetFov - this.currentFov) * (1 - Math.exp(-fovRate * safeDt));
       if (Math.abs(camera.fov - this.currentFov) > 0.02) {
         camera.fov = this.currentFov;
         camera.updateProjectionMatrix();

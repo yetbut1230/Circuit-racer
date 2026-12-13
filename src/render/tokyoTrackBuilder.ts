@@ -7,6 +7,7 @@ import {
   type GeometryPart,
 } from './meshMergeUtils';
 import type { TrackVisual } from './types';
+import { getTokyoRoadZone, getTokyoZoneSpans, isSInTokyoTunnel } from './tokyoZones';
 
 function createRng(seed: number): () => number {
   let state = seed >>> 0;
@@ -305,9 +306,14 @@ function createWetTokyoAsphaltTextures(anisotropy: number): WetAsphaltTextures {
       const streak = dampStreak[y];
       for (let x = 0; x < size; x++) {
         const idx = rowOff + x;
-        const roughAsphalt = 0.50 - wheelSheen[x] * 0.16 - height[idx] * 0.05 + streak * 0.015;
+        // wet 0.22..0.38 with longitudinal specular streaks along tire tracks
+        const longStreak = wheelSheen[x] * (0.5 + 0.5 * streak) * 0.07;
+        const roughAsphalt = Math.max(
+          0.22,
+          Math.min(0.38, 0.36 - wheelSheen[x] * 0.09 - longStreak - height[idx] * 0.03 + streak * 0.02),
+        );
         const rough = roughAsphalt * (1 - paintMask[idx]) + 0.54 * paintMask[idx];
-        const val = Math.max(76, Math.min(150, Math.round(rough * 255)));
+        const val = Math.max(56, Math.min(150, Math.round(rough * 255)));
         const p = idx << 2;
         data[p] = val;
         data[p + 1] = val;
@@ -341,10 +347,10 @@ function createStreetlampPoolTexture(anisotropy: number): THREE.CanvasTexture {
       ctx.translate(cx, cy);
       ctx.scale(1, ry / rx);
       const grad = ctx.createRadialGradient(0, 0, rx * 0.06, 0, 0, rx);
-      grad.addColorStop(0.0, 'rgba(255, 206, 138, 0.34)');
-      grad.addColorStop(0.38, 'rgba(255, 178, 92, 0.18)');
-      grad.addColorStop(0.75, 'rgba(255, 150, 72, 0.05)');
-      grad.addColorStop(1.0, 'rgba(255, 140, 64, 0.0)');
+      grad.addColorStop(0.0, 'rgba(255, 171, 82, 0.42)');
+      grad.addColorStop(0.4, 'rgba(255, 127, 46, 0.2)');
+      grad.addColorStop(0.78, 'rgba(255, 127, 46, 0.05)');
+      grad.addColorStop(1.0, 'rgba(255, 127, 46, 0.0)');
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(0, 0, rx, 0, Math.PI * 2);
@@ -474,25 +480,148 @@ function createJerseyBarrierTexture(anisotropy: number): THREE.CanvasTexture {
   return configureTexture(canvas, true, anisotropy);
 }
 
-function createSoundScreenGlassTexture(anisotropy: number): THREE.CanvasTexture {
+function createConcreteSoundWallTexture(anisotropy: number): THREE.CanvasTexture {
+  const size = 512;
+  const rand = createRng(7311);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    // x = U (bottom -> top of wall), y = V (along road)
+    ctx.fillStyle = '#c6ced8';
+    ctx.fillRect(0, 0, size, size);
+
+    // Acoustic louver bands running longitudinally along road
+    const bands = 12;
+    const bw = size / bands;
+    for (let i = 0; i < bands; i++) {
+      const x = i * bw;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.fillRect(x, 0, bw * 0.34, size);
+      ctx.fillStyle = 'rgba(68, 80, 96, 0.46)';
+      ctx.fillRect(x + bw * 0.34, 0, bw * 0.16, size);
+      ctx.fillStyle = 'rgba(38, 46, 58, 0.82)';
+      ctx.fillRect(x, 0, 2, size);
+    }
+
+    for (let i = 0; i < 1600; i++) {
+      const v = 152 + Math.floor(rand() * 38);
+      ctx.fillStyle = `rgba(${v}, ${v + 4}, ${v + 10}, 0.32)`;
+      ctx.fillRect(rand() * size, rand() * size, 2, 2);
+    }
+
+    // Dark vertical panel seams
+    ctx.fillStyle = 'rgba(26, 32, 42, 0.9)';
+    ctx.fillRect(0, 0, size, 4);
+    ctx.fillRect(0, size - 2, size, 2);
+
+    // Subtle road grime at lower wall base
+    const grime = ctx.createLinearGradient(0, 0, 84, 0);
+    grime.addColorStop(0, 'rgba(28, 32, 38, 0.46)');
+    grime.addColorStop(1, 'rgba(28, 32, 38, 0)');
+    ctx.fillStyle = grime;
+    ctx.fillRect(0, 0, 84, size);
+  }
+  return configureTexture(canvas, true, anisotropy);
+}
+
+function createKmMarkerTexture(anisotropy: number): THREE.CanvasTexture {
+  const w = 256;
+  const h = 128;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#0b5ab0';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(6, 6, w - 12, h - 12);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 48px sans-serif';
+    ctx.fillText('C1', w / 2, 42);
+    ctx.font = 'bold 36px sans-serif';
+    ctx.fillText('3.4 km', w / 2, 92);
+  }
+  return configureTexture(canvas, true, anisotropy, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping);
+}
+
+function createFireCabinetTexture(anisotropy: number): THREE.CanvasTexture {
   const size = 256;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d');
   if (ctx) {
-    const grad = ctx.createLinearGradient(0, 0, size, 0);
-    grad.addColorStop(0.0, 'rgba(32, 54, 82, 0.85)');
-    grad.addColorStop(0.5, 'rgba(20, 36, 58, 0.65)');
-    grad.addColorStop(1.0, 'rgba(32, 54, 82, 0.85)');
+    ctx.fillStyle = '#cc2020';
+    ctx.fillRect(0, 0, size, size);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 10;
+    ctx.strokeRect(10, 10, size - 20, size - 20);
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 60px sans-serif';
+    ctx.fillText('消火栓', size / 2, 94);
+    ctx.font = 'bold 54px sans-serif';
+    ctx.fillText('SOS', size / 2, 178);
+  }
+  return configureTexture(canvas, true, anisotropy, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping);
+}
+
+function createPortalGlowTexture(anisotropy: number): THREE.CanvasTexture {
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    grad.addColorStop(0.0, 'rgba(42, 104, 200, 0.62)');
+    grad.addColorStop(0.5, 'rgba(42, 104, 200, 0.28)');
+    grad.addColorStop(1.0, 'rgba(42, 104, 200, 0.0)');
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, size, size);
+  }
+  return configureTexture(canvas, true, anisotropy, THREE.ClampToEdgeWrapping, THREE.ClampToEdgeWrapping);
+}
 
-    // Metallic horizontal frame rails
-    ctx.fillStyle = 'rgba(130, 152, 178, 0.92)';
-    ctx.fillRect(0, 0, 12, size);
-    ctx.fillRect(size - 14, 0, 14, size);
-    ctx.fillRect(Math.floor(size * 0.5) - 4, 0, 8, size);
+/**
+ * 512x512 red-brown Japanese anti-skid asphalt overlay.
+ * White shoulder & dashed lane dividers match the 1024 main asphalt UV (14m tile).
+ */
+function createRedAntiSkidTexture(anisotropy: number): THREE.CanvasTexture {
+  const size = 512;
+  const rand = createRng(4417);
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.fillStyle = '#7a3326';
+    ctx.fillRect(0, 0, size, size);
+    for (let i = 0; i < 9500; i++) {
+      const v = rand();
+      ctx.fillStyle =
+        v < 0.48
+          ? 'rgba(144, 68, 48, 0.55)'
+          : v < 0.84
+            ? 'rgba(68, 24, 18, 0.55)'
+            : 'rgba(182, 114, 88, 0.42)';
+      ctx.fillRect(rand() * size, rand() * size, 2, 2);
+    }
+    ctx.fillStyle = '#e8e4de';
+    const half = 3.25;
+    ctx.fillRect(size * 0.026 - half, 0, half * 2, size);
+    ctx.fillRect(size * 0.974 - half, 0, half * 2, size);
+    const y0 = size * 0.08;
+    const dashLen = size * 0.40;
+    ctx.fillRect(size / 3 - half, y0, half * 2, dashLen);
+    ctx.fillRect((size * 2) / 3 - half, y0, half * 2, dashLen);
   }
   return configureTexture(canvas, true, anisotropy);
 }
@@ -508,23 +637,24 @@ function createTunnelWallTexture(anisotropy: number): THREE.CanvasTexture {
     // Upper concrete wall (left side of U in profile, or mapped via U=0..1 from bottom to top)
     // We map U=0 at bottom (y=0) to U=1 at top (y=height):
     // Bottom 55% (x = 0..280) = off-white ceramic tunnel tiles; Top 45% = dark acoustic concrete
-    const tileEnd = Math.floor(size * 0.56);
+    const tileEnd = Math.floor(size * 0.62);
 
-    ctx.fillStyle = '#c8ced6';
+    ctx.fillStyle = '#dce3ec';
     ctx.fillRect(0, 0, tileEnd, size);
 
-    // Ceramic tile grid
-    ctx.fillStyle = 'rgba(72, 82, 96, 0.35)';
-    for (let x = 0; x < tileEnd; x += 28) {
-      ctx.fillRect(x, 0, 2, size);
+    // Horizontal-jointed ceramic panels: crisp grooves run along the road (const U)
+    ctx.fillStyle = 'rgba(92, 104, 120, 0.55)';
+    for (let x = 0; x < tileEnd; x += 36) {
+      ctx.fillRect(x, 0, 3, size);
     }
-    for (let y = 0; y < size; y += 32) {
+    ctx.fillStyle = 'rgba(92, 104, 120, 0.25)';
+    for (let y = 0; y < size; y += 128) {
       ctx.fillRect(0, y, tileEnd, 2);
     }
 
     // Road-level exhaust grime near bottom (x = 0..42)
     const grime = ctx.createLinearGradient(0, 0, 56, 0);
-    grime.addColorStop(0.0, 'rgba(28, 32, 38, 0.72)');
+    grime.addColorStop(0.0, 'rgba(28, 32, 38, 0.45)');
     grime.addColorStop(1.0, 'rgba(28, 32, 38, 0.0)');
     ctx.fillStyle = grime;
     ctx.fillRect(0, 0, 56, size);
@@ -533,8 +663,8 @@ function createTunnelWallTexture(anisotropy: number): THREE.CanvasTexture {
     ctx.fillStyle = '#4f5866';
     ctx.fillRect(tileEnd - 8, 0, 14, size);
 
-    // Upper dark concrete
-    ctx.fillStyle = '#262c36';
+    // Upper dark acoustic concrete
+    ctx.fillStyle = '#222935';
     ctx.fillRect(tileEnd + 6, 0, size - tileEnd - 6, size);
     for (let i = 0; i < 2400; i++) {
       const x = tileEnd + 6 + rand() * (size - tileEnd - 6);
@@ -1074,7 +1204,6 @@ function buildTokyoStartGantry(
 
 function buildSoundBarrierScreens(
   track: TrackQuery,
-  openSpans: readonly ArcSpan[],
   barrierOffset: number,
   anisotropy: number,
 ): THREE.Group {
@@ -1083,58 +1212,62 @@ function buildSoundBarrierScreens(
   const total = track.definition.totalLength;
   const tunnelZones = track.definition.tunnelZones;
 
-  // 1) Semi-transparent dark-tinted glass screens (1 merged DC, skipped inside tunnelZones)
-  const glassParts: GeometryPart[] = [];
-  const screenProfile: ProfilePoint[] = [
+  // 1) Zone-aware light-gray-white concrete acoustic sound walls (1 merged DC)
+  // bayfront: Jersey only; urban-canyon: BOTH sides; arena-green: inner city (right) side only; tunnel: skip
+  const wallParts: GeometryPart[] = [];
+  const wallProfile: ProfilePoint[] = [
     { dOff: barrierOffset + 0.14, y: 1.05, u: 0.0 },
-    { dOff: barrierOffset + 0.14, y: 2.65, u: 1.0 },
+    { dOff: barrierOffset + 0.14, y: 3.45, u: 1.0 },
   ];
-  for (const span of openSpans) {
+  for (const span of getTokyoZoneSpans(total, tunnelZones)) {
+    if (span.zone !== 'urban-canyon' && span.zone !== 'arena-green') continue;
     const len = span.endS - span.startS;
     if (len < 3) continue;
     const steps = Math.max(8, Math.ceil(len / 3));
-    glassParts.push({
-      geo: buildExtrudedSideProfile(track, 'left', span.startS, len, steps, false, screenProfile, 4.5),
-    });
-    glassParts.push({
-      geo: buildExtrudedSideProfile(track, 'right', span.startS, len, steps, false, screenProfile, 4.5),
+    if (span.zone === 'urban-canyon') {
+      wallParts.push({
+        geo: buildExtrudedSideProfile(track, 'left', span.startS, len, steps, false, wallProfile, 5.0),
+      });
+    }
+    wallParts.push({
+      geo: buildExtrudedSideProfile(track, 'right', span.startS, len, steps, false, wallProfile, 5.0),
     });
   }
-  if (glassParts.length > 0) {
-    const glassGeo = mergeGeometryParts(glassParts, false);
-    for (const p of glassParts) p.geo.dispose();
-    const glassMat = new THREE.MeshStandardMaterial({
-      color: 0x1e3554,
-      map: createSoundScreenGlassTexture(anisotropy),
-      transparent: true,
-      opacity: 0.42,
-      roughness: 0.12,
-      metalness: 0.25,
+  if (wallParts.length > 0) {
+    const wallGeo = mergeGeometryParts(wallParts, false);
+    for (const p of wallParts) p.geo.dispose();
+    const wallMat = new THREE.MeshStandardMaterial({
+      map: createConcreteSoundWallTexture(anisotropy),
+      roughness: 0.72,
+      metalness: 0.08,
       side: THREE.DoubleSide,
-      depthWrite: false,
     });
-    const glassMesh = new THREE.Mesh(glassGeo, glassMat);
-    glassMesh.name = 'tokyo-sound-screen-glass';
-    glassMesh.castShadow = false;
-    glassMesh.receiveShadow = false;
-    group.add(glassMesh);
+    const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+    wallMesh.name = 'tokyo-sound-walls';
+    wallMesh.castShadow = false;
+    wallMesh.receiveShadow = false;
+    group.add(wallMesh);
   }
 
-  // 2) Instanced steel vertical H-posts every ~5m outside tunnelZones (1 DC)
+  // 2) Instanced H-posts every 5m (1 DC) + 3) Instanced blue km plaques every 35m on inner wall face (1 DC)
   const dummy = new THREE.Object3D();
   const postMatrices: THREE.Matrix4[] = [];
+  const plaqueMatrices: THREE.Matrix4[] = [];
   const postSpacing = 5.0;
   const postCount = Math.floor(total / postSpacing);
   for (let i = 0; i < postCount; i++) {
     const s = i * postSpacing;
-    if (isSInTunnelZones(s, tunnelZones, total, 1.0)) continue;
+    if (isSInTokyoTunnel(s, tunnelZones, total, 1.0)) continue;
+    const zone = getTokyoRoadZone(s, total, tunnelZones);
+    if (zone !== 'urban-canyon' && zone !== 'arena-green') continue;
     const c = track.sampleCenterline(s);
     const yaw = Math.atan2(c.tangent.x, c.tangent.z);
-    for (const sign of [-1, 1] as const) {
-      const d = sign * (c.halfWidth + barrierOffset + 0.16);
+    const sides: ReadonlyArray<-1 | 1> = zone === 'urban-canyon' ? [-1, 1] : [1];
+    for (const sign of sides) {
+      const d = sign * (c.halfWidth + barrierOffset + 0.14);
       dummy.position.set(
         c.position.x + c.right.x * d,
-        c.position.y + 1.85,
+        c.position.y + 2.25,
         c.position.z + c.right.z * d,
       );
       dummy.rotation.set(0, yaw, 0);
@@ -1142,24 +1275,61 @@ function buildSoundBarrierScreens(
       dummy.updateMatrix();
       postMatrices.push(dummy.matrix.clone());
     }
-  }
-  if (postMatrices.length > 0) {
-    const postGeo = new THREE.BoxGeometry(0.10, 1.66, 0.10);
-    const postMat = new THREE.MeshStandardMaterial({
-      color: '#2c3846',
-      roughness: 0.42,
-      metalness: 0.72,
-    });
-    const postsInst = new THREE.InstancedMesh(postGeo, postMat, postMatrices.length);
-    postsInst.name = 'tokyo-sound-screen-posts';
-    postsInst.castShadow = false;
-    postsInst.receiveShadow = false;
-    postsInst.frustumCulled = false;
-    for (let i = 0; i < postMatrices.length; i++) {
-      postsInst.setMatrixAt(i, postMatrices[i]);
+    if (i % 7 === 0) {
+      const d = c.halfWidth + barrierOffset + 0.08;
+      const inwardYaw = Math.atan2(-c.right.x, -c.right.z);
+      dummy.position.set(
+        c.position.x + c.right.x * d,
+        c.position.y + 2.55,
+        c.position.z + c.right.z * d,
+      );
+      dummy.rotation.set(0, inwardYaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      plaqueMatrices.push(dummy.matrix.clone());
     }
-    postsInst.instanceMatrix.needsUpdate = true;
-    group.add(postsInst);
+  }
+
+  const addInstanced = (
+    name: string,
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    matrices: THREE.Matrix4[],
+  ): void => {
+    const inst = new THREE.InstancedMesh(geo, mat, matrices.length);
+    inst.name = name;
+    inst.castShadow = false;
+    inst.receiveShadow = false;
+    inst.frustumCulled = false;
+    for (let i = 0; i < matrices.length; i++) {
+      inst.setMatrixAt(i, matrices[i]);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    group.add(inst);
+  };
+
+  if (postMatrices.length > 0) {
+    addInstanced(
+      'tokyo-sound-wall-posts',
+      new THREE.BoxGeometry(0.12, 2.42, 0.12),
+      new THREE.MeshStandardMaterial({
+        color: '#2c3846',
+        roughness: 0.42,
+        metalness: 0.72,
+      }),
+      postMatrices,
+    );
+  }
+  if (plaqueMatrices.length > 0) {
+    addInstanced(
+      'tokyo-km-plaques',
+      new THREE.PlaneGeometry(1.1, 0.55),
+      new THREE.MeshBasicMaterial({
+        map: createKmMarkerTexture(anisotropy),
+        toneMapped: false,
+      }),
+      plaqueMatrices,
+    );
   }
 
   return group;
@@ -1178,10 +1348,19 @@ function buildShutoTunnels(
   const total = track.definition.totalLength;
   const wallParts: GeometryPart[] = [];
   const ceilingPortalParts: GeometryPart[] = [];
-  const lightStripParts: GeometryPart[] = [];
   const delineatorParts: GeometryPart[] = [];
+  const steelParts: GeometryPart[] = [];
+  const windowGlowParts: GeometryPart[] = [];
+  const portalGlowParts: GeometryPart[] = [];
+  const ledMatrices: THREE.Matrix4[] = [];
+  const cabinetMatrices: THREE.Matrix4[] = [];
   const exitSignMatrices: THREE.Matrix4[] = [];
+
   const dummy = new THREE.Object3D();
+  const yawQ = new THREE.Quaternion();
+  const rollQ = new THREE.Quaternion();
+  const yAxis = new THREE.Vector3(0, 1, 0);
+  const zAxis = new THREE.Vector3(0, 0, 1);
 
   for (const zone of tunnelZones) {
     const span = zoneSpan(zone.startS, zone.endS, total);
@@ -1190,22 +1369,52 @@ function buildShutoTunnels(
     const steps = Math.max(24, Math.ceil(span / 3));
     const wallOffset = barrierOffset + 0.04;
 
-    // 1) Left & right inner tiled walls (U=0 bottom -> U=1 top)
-    wallParts.push({
-      geo: buildExtrudedSideProfile(
-        track,
-        'left',
-        zone.startS,
-        span,
-        steps,
-        false,
-        [
-          { dOff: wallOffset, y: 0.0, u: 0.0 },
-          { dOff: wallOffset, y: height, u: 1.0 },
-        ],
-        10.0,
-      ),
-    });
+    // Semi-open section on ~65m of middle of tunnel (span frac 0.28..0.50), LEFT/outer wall y 1.35..4.8m
+    const hasOpening = span >= 60;
+    const openA = hasOpening ? span * 0.28 : 0;
+    const openB = hasOpening ? span * 0.50 : 0;
+    const winLo = 1.35;
+    const winHi = 4.8;
+    const stepsFor = (len: number): number => Math.max(4, Math.ceil(len / 3));
+
+    const pushLeftWall = (from: number, len: number, y0: number, y1: number): void => {
+      if (len < 0.5) return;
+      wallParts.push({
+        geo: buildExtrudedSideProfile(
+          track,
+          'left',
+          zone.startS + from,
+          len,
+          stepsFor(len),
+          false,
+          [
+            { dOff: wallOffset, y: y0, u: y0 / height },
+            { dOff: wallOffset, y: y1, u: y1 / height },
+          ],
+          10.0,
+        ),
+      });
+    };
+
+    const pushLeftShell = (from: number, len: number, y0: number, y1: number): void => {
+      if (len < 0.5) return;
+      ceilingPortalParts.push({
+        geo: buildFullSectionGeometry(
+          track,
+          zone.startS + from,
+          len,
+          stepsFor(len),
+          false,
+          [
+            { sideSign: -1, dOff: wallOffset + 0.45, y: y0, u: 0.0 },
+            { sideSign: -1, dOff: wallOffset + 0.45, y: y1, u: 0.3 },
+          ],
+          12.0,
+        ),
+      });
+    };
+
+    // 1) Inner tiled walls (U=0 bottom -> U=1 top)
     wallParts.push({
       geo: buildExtrudedSideProfile(
         track,
@@ -1221,25 +1430,131 @@ function buildShutoTunnels(
         10.0,
       ),
     });
+    if (hasOpening) {
+      pushLeftWall(0, span, 0.0, winLo);
+      pushLeftWall(0, openA, winLo, height);
+      pushLeftWall(openA, openB - openA, winHi, height);
+      pushLeftWall(openB, span - openB, winLo, height);
+    } else {
+      pushLeftWall(0, span, 0.0, height);
+    }
 
-    // 2) Dark acoustic ceiling + outer roof slab (inward ceiling + outer shell roof)
-    const ceilingProfile: FullSectionPoint[] = [
-      { sideSign: 1, dOff: wallOffset + 0.35, y: height, u: 0.0 },
-      { sideSign: -1, dOff: wallOffset + 0.35, y: height, u: 1.0 },
-    ];
+    // 2) Dark acoustic ceiling + outer roof/right shell + split left outer shell
     ceilingPortalParts.push({
-      geo: buildFullSectionGeometry(track, zone.startS, span, steps, false, ceilingProfile, 12.0),
+      geo: buildFullSectionGeometry(
+        track,
+        zone.startS,
+        span,
+        steps,
+        false,
+        [
+          { sideSign: 1, dOff: wallOffset + 0.35, y: height, u: 0.0 },
+          { sideSign: -1, dOff: wallOffset + 0.35, y: height, u: 1.0 },
+        ],
+        12.0,
+      ),
     });
-    // Outer upper roof/side box shell so tunnel looks solid from outside elevated views
-    const outerShellProfile: FullSectionPoint[] = [
-      { sideSign: -1, dOff: wallOffset + 0.45, y: 0.0, u: 0.0 },
-      { sideSign: -1, dOff: wallOffset + 0.45, y: height + 0.55, u: 0.3 },
-      { sideSign: 1, dOff: wallOffset + 0.45, y: height + 0.55, u: 0.7 },
-      { sideSign: 1, dOff: wallOffset + 0.45, y: 0.0, u: 1.0 },
-    ];
     ceilingPortalParts.push({
-      geo: buildFullSectionGeometry(track, zone.startS, span, steps, false, outerShellProfile, 12.0),
+      geo: buildFullSectionGeometry(
+        track,
+        zone.startS,
+        span,
+        steps,
+        false,
+        [
+          { sideSign: -1, dOff: wallOffset + 0.45, y: height + 0.55, u: 0.3 },
+          { sideSign: 1, dOff: wallOffset + 0.45, y: height + 0.55, u: 0.7 },
+          { sideSign: 1, dOff: wallOffset + 0.45, y: 0.0, u: 1.0 },
+        ],
+        12.0,
+      ),
     });
+    if (hasOpening) {
+      pushLeftShell(0, span, 0.0, winLo);
+      pushLeftShell(0, openA, winLo, height + 0.55);
+      pushLeftShell(openA, openB - openA, winHi, height + 0.55);
+      pushLeftShell(openB, span - openB, winLo, height + 0.55);
+
+      // Warm-amber glow strip behind opening (translucent so layered highway/skyline remain visible)
+      windowGlowParts.push({
+        geo: buildExtrudedSideProfile(
+          track,
+          'left',
+          zone.startS + openA,
+          openB - openA,
+          stepsFor(openB - openA),
+          false,
+          [
+            { dOff: wallOffset + 1.15, y: winLo, u: 0 },
+            { dOff: wallOffset + 1.15, y: winLo + 1.55, u: 1 },
+          ],
+          10.0,
+        ),
+      });
+
+      // Blue steel I-beam columns + top/bottom horizontal girders (#275285, merged 1 DC)
+      const colH = winHi - winLo;
+      const flangeGeo = new THREE.BoxGeometry(0.32, colH, 0.06);
+      const webGeo = new THREE.BoxGeometry(0.08, colH, 0.24);
+      const colCount = Math.max(2, Math.floor((openB - openA) / 7.5) + 1);
+      for (let k = 0; k < colCount; k++) {
+        const s = wrapS(zone.startS + openA + ((openB - openA) * k) / (colCount - 1), total);
+        const c = track.sampleCenterline(s);
+        const yaw = Math.atan2(c.tangent.x, c.tangent.z);
+        const d = -(c.halfWidth + wallOffset + 0.16);
+        const baseX = c.position.x + c.right.x * d;
+        const baseY = c.position.y + (winLo + winHi) * 0.5;
+        const baseZ = c.position.z + c.right.z * d;
+
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(1, 1, 1);
+
+        dummy.position.set(baseX, baseY, baseZ);
+        dummy.updateMatrix();
+        steelParts.push({ geo: webGeo, matrix: dummy.matrix.clone() });
+
+        for (const zOff of [-0.14, 0.14]) {
+          dummy.position.set(baseX + c.tangent.x * zOff, baseY, baseZ + c.tangent.z * zOff);
+          dummy.updateMatrix();
+          steelParts.push({ geo: flangeGeo, matrix: dummy.matrix.clone() });
+        }
+      }
+      flangeGeo.dispose();
+      webGeo.dispose();
+
+      const girderSegs = Math.max(2, Math.ceil((openB - openA) / 4));
+      const segLen = (openB - openA) / girderSegs;
+      const topGirderGeo = new THREE.BoxGeometry(0.34, 0.36, segLen + 0.12);
+      const sillGirderGeo = new THREE.BoxGeometry(0.34, 0.18, segLen + 0.12);
+      for (let k = 0; k < girderSegs; k++) {
+        const s = wrapS(zone.startS + openA + segLen * (k + 0.5), total);
+        const c = track.sampleCenterline(s);
+        const yaw = Math.atan2(c.tangent.x, c.tangent.z);
+        const d = -(c.halfWidth + wallOffset + 0.16);
+        dummy.rotation.set(0, yaw, 0);
+        dummy.scale.set(1, 1, 1);
+
+        dummy.position.set(
+          c.position.x + c.right.x * d,
+          c.position.y + winHi - 0.18,
+          c.position.z + c.right.z * d,
+        );
+        dummy.updateMatrix();
+        steelParts.push({ geo: topGirderGeo, matrix: dummy.matrix.clone() });
+
+        dummy.position.set(
+          c.position.x + c.right.x * d,
+          c.position.y + winLo + 0.09,
+          c.position.z + c.right.z * d,
+        );
+        dummy.updateMatrix();
+        steelParts.push({ geo: sillGirderGeo, matrix: dummy.matrix.clone() });
+      }
+      topGirderGeo.dispose();
+      sillGirderGeo.dispose();
+    } else {
+      pushLeftShell(0, span, 0.0, height + 0.55);
+    }
 
     // Entry & exit portal collar frames
     for (const portalS of [zone.startS, zone.endS]) {
@@ -1270,18 +1585,46 @@ function buildShutoTunnels(
       colGeo.dispose();
     }
 
-    // 3) Twin continuous ceiling warm-white emissive light strips
-    for (const sign of [-1, 1] as const) {
-      const stripProfile: FullSectionPoint[] = [
-        { sideSign: sign, dOff: -2.2, y: height - 0.06, u: 0 },
-        { sideSign: sign, dOff: -1.82, y: height - 0.06, u: 1 },
-      ];
-      if (sign === -1) {
-        stripProfile.reverse();
+    // Exit portal midnight-blue glow plane framing the exit portal
+    {
+      const c = track.sampleCenterline(zone.endS);
+      const yaw = Math.atan2(c.tangent.x, c.tangent.z);
+      const glowW = (c.halfWidth + wallOffset + 0.55) * 2 + 4.0;
+      const glowH = height + 3.5;
+      const glowGeo = new THREE.PlaneGeometry(glowW, glowH);
+      dummy.position.set(
+        c.position.x + c.tangent.x * 0.75,
+        c.position.y + height * 0.55,
+        c.position.z + c.tangent.z * 0.75,
+      );
+      dummy.rotation.set(0, yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      portalGlowParts.push({ geo: glowGeo, matrix: dummy.matrix.clone() });
+      glowGeo.dispose();
+    }
+
+    // 3) Dual rows of 32deg inward-tilted cool-white LED bars at ceiling coves every 7.2m (1 DC)
+    const ledCount = Math.floor(span / 7.2);
+    const tiltRad = THREE.MathUtils.degToRad(32);
+    for (let k = 0; k < ledCount; k++) {
+      const s = wrapS(zone.startS + 3.6 + k * 7.2, total);
+      const c = track.sampleCenterline(s);
+      const yaw = Math.atan2(c.tangent.x, c.tangent.z);
+      yawQ.setFromAxisAngle(yAxis, yaw);
+      for (const sign of [-1, 1] as const) {
+        const d = sign * (c.halfWidth + wallOffset - 0.55);
+        rollQ.setFromAxisAngle(zAxis, sign * tiltRad);
+        dummy.position.set(
+          c.position.x + c.right.x * d,
+          c.position.y + height - 0.35,
+          c.position.z + c.right.z * d,
+        );
+        dummy.quaternion.copy(yawQ).multiply(rollQ);
+        dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        ledMatrices.push(dummy.matrix.clone());
       }
-      lightStripParts.push({
-        geo: buildFullSectionGeometry(track, zone.startS, span, steps, false, stripProfile, 10.0),
-      });
     }
 
     // 4) Reflective amber/white sidewall delineator strips at y = 1.15m
@@ -1310,9 +1653,11 @@ function buildShutoTunnels(
       const dist = ((k + 0.5) / signCount) * span;
       const s = wrapS(zone.startS + dist, total);
       const c = track.sampleCenterline(s);
-      const sideSign = k % 2 === 0 ? -1 : 1;
+      let sideSign: -1 | 1 = k % 2 === 0 ? -1 : 1;
+      if (hasOpening && sideSign === -1 && dist >= openA - 2 && dist <= openB + 2) {
+        sideSign = 1;
+      }
       const d = sideSign * (c.halfWidth + wallOffset - 0.05);
-      // Face inward toward road centerline
       const inwardX = -sideSign * c.right.x;
       const inwardZ = -sideSign * c.right.z;
       const yaw = Math.atan2(inwardX, inwardZ);
@@ -1326,84 +1671,158 @@ function buildShutoTunnels(
       dummy.updateMatrix();
       exitSignMatrices.push(dummy.matrix.clone());
     }
+
+    // 6) Red fire hydrant / emergency cabinets every ~38m alternating sides (1 DC)
+    const cabCount = Math.floor(span / 38);
+    for (let k = 0; k < cabCount; k++) {
+      const dist = 19 + k * 38;
+      const s = wrapS(zone.startS + dist, total);
+      const c = track.sampleCenterline(s);
+      let sideSign: -1 | 1 = k % 2 === 0 ? 1 : -1;
+      if (hasOpening && sideSign === -1 && dist >= openA - 2 && dist <= openB + 2) {
+        sideSign = 1;
+      }
+      const yaw = Math.atan2(c.tangent.x, c.tangent.z);
+      const d = sideSign * (c.halfWidth + wallOffset - 0.09);
+      dummy.position.set(
+        c.position.x + c.right.x * d,
+        c.position.y + 1.92,
+        c.position.z + c.right.z * d,
+      );
+      dummy.rotation.set(0, yaw, 0);
+      dummy.scale.set(1, 1, 1);
+      dummy.updateMatrix();
+      cabinetMatrices.push(dummy.matrix.clone());
+    }
   }
 
-  if (wallParts.length > 0) {
-    const wallGeo = mergeGeometryParts(wallParts, false);
-    for (const p of wallParts) p.geo.dispose();
-    const wallMat = new THREE.MeshStandardMaterial({
+  const addMerged = (name: string, parts: GeometryPart[], mat: THREE.Material): void => {
+    if (parts.length === 0) {
+      (mat as THREE.MeshStandardMaterial).map?.dispose();
+      mat.dispose();
+      return;
+    }
+    const geo = mergeGeometryParts(parts, false);
+    for (const p of parts) p.geo.dispose();
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = name;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    group.add(mesh);
+  };
+
+  const addInstanced = (
+    name: string,
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    matrices: THREE.Matrix4[],
+  ): void => {
+    if (matrices.length === 0) {
+      geo.dispose();
+      (mat as THREE.MeshStandardMaterial).map?.dispose();
+      mat.dispose();
+      return;
+    }
+    const inst = new THREE.InstancedMesh(geo, mat, matrices.length);
+    inst.name = name;
+    inst.castShadow = false;
+    inst.receiveShadow = false;
+    inst.frustumCulled = false;
+    for (let i = 0; i < matrices.length; i++) {
+      inst.setMatrixAt(i, matrices[i]);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    group.add(inst);
+  };
+
+  addMerged(
+    'tokyo-tunnel-walls',
+    wallParts,
+    new THREE.MeshStandardMaterial({
       map: createTunnelWallTexture(anisotropy),
       roughness: 0.42,
       metalness: 0.08,
-    });
-    const wallMesh = new THREE.Mesh(wallGeo, wallMat);
-    wallMesh.name = 'tokyo-tunnel-walls';
-    wallMesh.castShadow = false;
-    wallMesh.receiveShadow = false;
-    group.add(wallMesh);
-  }
-
-  if (ceilingPortalParts.length > 0) {
-    const ceilGeo = mergeGeometryParts(ceilingPortalParts, false);
-    for (const p of ceilingPortalParts) p.geo.dispose();
-    const ceilMat = new THREE.MeshStandardMaterial({
+    }),
+  );
+  addMerged(
+    'tokyo-tunnel-ceiling-portals',
+    ceilingPortalParts,
+    new THREE.MeshStandardMaterial({
       color: '#1b2029',
       roughness: 0.88,
       metalness: 0.08,
-    });
-    const ceilMesh = new THREE.Mesh(ceilGeo, ceilMat);
-    ceilMesh.name = 'tokyo-tunnel-ceiling-portals';
-    ceilMesh.castShadow = false;
-    ceilMesh.receiveShadow = false;
-    group.add(ceilMesh);
-  }
-
-  if (lightStripParts.length > 0) {
-    const lightGeo = mergeGeometryParts(lightStripParts, false);
-    for (const p of lightStripParts) p.geo.dispose();
-    const lightMat = new THREE.MeshBasicMaterial({
-      color: 0xfff3de,
+    }),
+  );
+  addMerged(
+    'tokyo-tunnel-window-steel',
+    steelParts,
+    new THREE.MeshStandardMaterial({
+      color: '#275285',
+      roughness: 0.46,
+      metalness: 0.62,
+    }),
+  );
+  addMerged(
+    'tokyo-tunnel-window-glow',
+    windowGlowParts,
+    new THREE.MeshBasicMaterial({
+      color: 0xff9b38,
+      transparent: true,
+      opacity: 0.42,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
       side: THREE.DoubleSide,
       toneMapped: false,
-    });
-    const lightMesh = new THREE.Mesh(lightGeo, lightMat);
-    lightMesh.name = 'tokyo-tunnel-ceiling-lights';
-    lightMesh.castShadow = false;
-    lightMesh.receiveShadow = false;
-    group.add(lightMesh);
-  }
-
-  if (delineatorParts.length > 0) {
-    const delinGeo = mergeGeometryParts(delineatorParts, false);
-    for (const p of delineatorParts) p.geo.dispose();
-    const delinMat = new THREE.MeshBasicMaterial({
+    }),
+  );
+  addMerged(
+    'tokyo-tunnel-exit-glow',
+    portalGlowParts,
+    new THREE.MeshBasicMaterial({
+      map: createPortalGlowTexture(anisotropy),
+      transparent: true,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    }),
+  );
+  addMerged(
+    'tokyo-tunnel-delineators',
+    delineatorParts,
+    new THREE.MeshBasicMaterial({
       map: createTunnelDelineatorTexture(anisotropy),
       toneMapped: false,
-    });
-    const delinMesh = new THREE.Mesh(delinGeo, delinMat);
-    delinMesh.name = 'tokyo-tunnel-delineators';
-    delinMesh.castShadow = false;
-    delinMesh.receiveShadow = false;
-    group.add(delinMesh);
-  }
-
-  if (exitSignMatrices.length > 0) {
-    const signGeo = new THREE.PlaneGeometry(1.35, 0.68);
-    const signMat = new THREE.MeshBasicMaterial({
+    }),
+  );
+  addInstanced(
+    'tokyo-tunnel-led-bars',
+    new THREE.BoxGeometry(0.18, 0.08, 4.0),
+    new THREE.MeshBasicMaterial({
+      color: 0xeaf6ff,
+      toneMapped: false,
+    }),
+    ledMatrices,
+  );
+  addInstanced(
+    'tokyo-tunnel-fire-cabinets',
+    new THREE.BoxGeometry(0.18, 1.35, 0.95),
+    new THREE.MeshStandardMaterial({
+      map: createFireCabinetTexture(anisotropy),
+      roughness: 0.35,
+      metalness: 0.2,
+    }),
+    cabinetMatrices,
+  );
+  addInstanced(
+    'tokyo-tunnel-exit-signs',
+    new THREE.PlaneGeometry(1.35, 0.68),
+    new THREE.MeshBasicMaterial({
       map: createExitSignTexture(anisotropy),
       toneMapped: false,
-    });
-    const signInst = new THREE.InstancedMesh(signGeo, signMat, exitSignMatrices.length);
-    signInst.name = 'tokyo-tunnel-exit-signs';
-    signInst.castShadow = false;
-    signInst.receiveShadow = false;
-    signInst.frustumCulled = false;
-    for (let i = 0; i < exitSignMatrices.length; i++) {
-      signInst.setMatrixAt(i, exitSignMatrices[i]);
-    }
-    signInst.instanceMatrix.needsUpdate = true;
-    group.add(signInst);
-  }
+    }),
+    exitSignMatrices,
+  );
 
   return group;
 }
@@ -1448,8 +1867,8 @@ export function buildTokyoTrackMesh(track: TrackQuery): TrackVisual {
     normalScale: new THREE.Vector2(0.55, 0.55),
     roughnessMap: asphaltTex.roughnessMap,
     roughness: 1.0,
-    metalness: 0.14,
-    envMapIntensity: 1.25,
+    metalness: 0.20,
+    envMapIntensity: 1.45,
   });
   const asphaltMesh = new THREE.Mesh(asphaltGeo, asphaltMat);
   asphaltMesh.name = 'tokyo-asphalt-surface';
@@ -1483,7 +1902,7 @@ export function buildTokyoTrackMesh(track: TrackQuery): TrackVisual {
         v: dist / 28,
       });
     }
-    poolParts.push({ geo: buildRibbonGeometry(samples, false, 0.006) });
+    poolParts.push({ geo: buildRibbonGeometry(samples, false, 0.012) });
   }
   if (poolParts.length > 0) {
     const poolGeo = mergeGeometryParts(poolParts, false);
@@ -1504,6 +1923,62 @@ export function buildTokyoTrackMesh(track: TrackQuery): TrackVisual {
     poolMesh.castShadow = false;
     poolMesh.receiveShadow = false;
     root.add(poolMesh);
+  }
+
+  // 2b) Red-brown Japanese anti-skid asphalt overlays (1 merged DC, skip tunnel)
+  const antiSkidFracs: ReadonlyArray<readonly [number, number]> = [
+    [0.12, 0.175],
+    [0.43, 0.485],
+    [0.81, 0.86],
+  ];
+  const antiSkidParts: GeometryPart[] = [];
+  for (const [f0, f1] of antiSkidFracs) {
+    const zStart = f0 * total;
+    const zEnd = f1 * total;
+    for (const open of openSpans) {
+      const a = Math.max(zStart, open.startS);
+      const b = Math.min(zEnd, open.endS);
+      const len = b - a;
+      if (len < 3) continue;
+      const segSteps = Math.max(8, Math.ceil(len / 2.2));
+      const samples: RibbonSample[] = [];
+      for (let i = 0; i <= segSteps; i++) {
+        const s = a + (len * i) / segSteps;
+        const c = track.sampleCenterline(s);
+        const hw = c.halfWidth;
+        samples.push({
+          left: new THREE.Vector3(
+            c.position.x - c.right.x * hw,
+            c.position.y,
+            c.position.z - c.right.z * hw,
+          ),
+          right: new THREE.Vector3(
+            c.position.x + c.right.x * hw,
+            c.position.y,
+            c.position.z + c.right.z * hw,
+          ),
+          v: s / 14,
+        });
+      }
+      antiSkidParts.push({ geo: buildRibbonGeometry(samples, false, 0.008) });
+    }
+  }
+  if (antiSkidParts.length > 0) {
+    const antiSkidGeo = mergeGeometryParts(antiSkidParts, false);
+    for (const p of antiSkidParts) p.geo.dispose();
+    const antiSkidMat = new THREE.MeshStandardMaterial({
+      map: createRedAntiSkidTexture(anisotropy),
+      roughness: 0.72,
+      metalness: 0.06,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+    const antiSkidMesh = new THREE.Mesh(antiSkidGeo, antiSkidMat);
+    antiSkidMesh.name = 'tokyo-red-antiskid';
+    antiSkidMesh.castShadow = false;
+    antiSkidMesh.receiveShadow = true;
+    root.add(antiSkidMesh);
   }
 
   // 3) Merged starting grid boxes + deceleration warning bars (1 DC)
@@ -1561,10 +2036,10 @@ export function buildTokyoTrackMesh(track: TrackQuery): TrackVisual {
   jerseyMesh.receiveShadow = true;
   root.add(jerseyMesh);
 
-  // 14-15) Dark-tinted glass/metal highway sound-barrier screens outside tunnels (2 DCs)
-  root.add(buildSoundBarrierScreens(track, openSpans, barrierOffset, anisotropy));
+  // 14-16) Zone-aware concrete sound walls + H-posts + blue km plaques (3 DCs)
+  root.add(buildSoundBarrierScreens(track, barrierOffset, anisotropy));
 
-  // 16-20) Illuminated Shuto Tunnels (up to 5 DCs)
+  // 17-25) Illuminated Shuto Tunnels with semi-open section, LED bars, fire cabinets, exit glow (9 DCs)
   if (tunnelZones.length > 0) {
     root.add(buildShutoTunnels(track, tunnelZones, barrierOffset, anisotropy));
   }

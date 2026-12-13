@@ -318,30 +318,30 @@ function createTokyoNightSkyTexture(): THREE.CanvasTexture | null {
 
   // 1. Midnight blue-purple zenith to indigo sky & dark urban lower hemisphere
   const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
-  skyGrad.addColorStop(0.0, '#050816');
-  skyGrad.addColorStop(0.24, '#091026');
-  skyGrad.addColorStop(0.42, '#0e1530');
-  skyGrad.addColorStop(0.5, '#191d3b');
-  skyGrad.addColorStop(0.55, '#111526');
-  skyGrad.addColorStop(0.75, '#090c17');
-  skyGrad.addColorStop(1.0, '#05070e');
+  skyGrad.addColorStop(0.0, '#061124');
+  skyGrad.addColorStop(0.2, '#091936');
+  skyGrad.addColorStop(0.38, '#0e244a');
+  skyGrad.addColorStop(0.5, '#142e57');
+  skyGrad.addColorStop(0.56, '#0b1830');
+  skyGrad.addColorStop(0.78, '#081225');
+  skyGrad.addColorStop(1.0, '#050a16');
   ctx.fillStyle = skyGrad;
   ctx.fillRect(0, 0, w, h);
 
   // 2. Subtle warm/magenta/cyan Tokyo horizon city skyglow lobes
   const rand = createSeededRandom(8842);
   const glowColors = [
-    'rgba(255, 138, 86, 0.22)',
-    'rgba(214, 92, 184, 0.18)',
-    'rgba(74, 188, 255, 0.18)',
-    'rgba(255, 196, 120, 0.16)',
+    'rgba(255, 164, 84, 0.22)',
+    'rgba(72, 174, 255, 0.20)',
+    'rgba(255, 164, 84, 0.22)',
+    'rgba(72, 174, 255, 0.20)',
   ];
   for (let i = 0; i < 14; i++) {
     const cx = rand() * w;
     const cy = horizonY - 12 + (rand() - 0.5) * 32;
     const rx = 85 + rand() * 145;
     const ry = 22 + rand() * 34;
-    drawWrappedRadial(ctx, w, cx, cy, rx, ry, glowColors[i % glowColors.length], 'rgba(14,21,48,0)');
+    drawWrappedRadial(ctx, w, cx, cy, rx, ry, glowColors[i % glowColors.length], 'rgba(20,46,87,0)');
   }
 
   // 3. Faint crisp stars in upper midnight dome
@@ -355,7 +355,7 @@ function createTokyoNightSkyTexture(): THREE.CanvasTexture | null {
   }
 
   // 4. Distant dark Tokyo skyline silhouette & vivid horizon specular light strips for PMREM car-paint highlights
-  ctx.fillStyle = '#070a14';
+  ctx.fillStyle = '#060d1c';
   for (let x = 0; x < w; x += 14) {
     const bh = 8 + rand() * 34;
     ctx.fillRect(x, horizonY - bh, 12, bh + 6);
@@ -379,11 +379,11 @@ function createTokyoNightSkyTexture(): THREE.CanvasTexture | null {
     }
   }
 
-  // Soft horizon atmospheric blend matching night fog (#090d1f)
+  // Soft horizon atmospheric blend matching night fog (#0d2140)
   const fogVeil = ctx.createLinearGradient(0, horizonY - 22, 0, horizonY + 28);
-  fogVeil.addColorStop(0.0, 'rgba(9, 13, 31, 0)');
-  fogVeil.addColorStop(0.58, 'rgba(9, 13, 31, 0.42)');
-  fogVeil.addColorStop(1.0, 'rgba(9, 13, 31, 0)');
+  fogVeil.addColorStop(0.0, 'rgba(13, 33, 64, 0)');
+  fogVeil.addColorStop(0.58, 'rgba(13, 33, 64, 0.42)');
+  fogVeil.addColorStop(1.0, 'rgba(13, 33, 64, 0)');
   ctx.fillStyle = fogVeil;
   ctx.fillRect(0, horizonY - 22, w, 50);
 
@@ -581,7 +581,7 @@ export class AtmosphereManager {
       this.ensureNightEnvironment();
 
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.10;
+      this.renderer.toneMappingExposure = 1.14;
 
       this.scene.background = this.nightSkyTex;
       this.scene.backgroundIntensity = 1.0;
@@ -589,22 +589,22 @@ export class AtmosphereManager {
       this.scene.backgroundRotation.set(0, 0, 0);
 
       this.scene.environment = this.nightEnvTarget ? this.nightEnvTarget.texture : null;
-      this.scene.environmentIntensity = 0.92;
+      this.scene.environmentIntensity = 0.96;
       this.scene.environmentRotation.set(0, 0, 0);
 
-      this.fog.color.setHex(0x090d1f);
-      this.fog.density = 0.0020;
+      this.fog.color.setHex(0x0d2140);
+      this.fog.density = 0.00145;
 
-      this.hemiLight.color.setHex(0x3a4f8a);
-      this.hemiLight.groundColor.setHex(0x161924);
-      this.hemiLight.intensity = 0.62;
+      this.hemiLight.color.setHex(0x4270b8);
+      this.hemiLight.groundColor.setHex(0x2b221c);
+      this.hemiLight.intensity = 0.72;
 
       computeSunDirection(32, 138, this.sunDir);
-      this.sunLight.color.setHex(0x8aa8e8);
-      this.sunLight.intensity = 0.85;
+      this.sunLight.color.setHex(0x90baf8);
+      this.sunLight.intensity = 0.90;
 
-      this.fillLight.color.setHex(0xc878b8);
-      this.fillLight.intensity = 0.38;
+      this.fillLight.color.setHex(0xe89858);
+      this.fillLight.intensity = 0.46;
 
       this.updateSunTarget(this.lastTargetX, this.lastTargetZ, this.lastTargetY);
       return;

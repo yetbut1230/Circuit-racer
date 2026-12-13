@@ -7,7 +7,11 @@ import { buildCarMesh, buildGhostCarMesh } from './carMeshBuilder';
 import { buildEnvironmentMesh, disposeEnvironmentMesh } from './environmentBuilder';
 import { PostPipeline } from './postPipeline';
 import { createDynamicRacingLine, type DynamicRacingLine } from './racingLineBuilder';
-import { buildTokyoEnvironmentMesh, disposeTokyoEnvironmentMesh } from './tokyoEnvironmentBuilder';
+import {
+  buildTokyoEnvironmentMesh,
+  disposeTokyoEnvironmentMesh,
+  updateTokyoEnvironmentMesh,
+} from './tokyoEnvironmentBuilder';
 import { buildTokyoTrackMesh, disposeTokyoTrackMesh } from './tokyoTrackBuilder';
 import { buildTrackMesh } from './trackMeshBuilder';
 import type { CarVisual, GhostVisual, TrackVisual, VfxSystem } from './types';
@@ -363,6 +367,9 @@ export class SceneManager {
       frame.vehicle.position.z,
       frame.vehicle.position.y,
     );
+    if (this.currentIsNight) {
+      updateTokyoEnvironmentMesh(this.environmentGroup, now * 0.001);
+    }
     this.postPipeline.render();
   }
 
